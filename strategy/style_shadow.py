@@ -38,6 +38,10 @@ PROMOTION_MIN_SIGNAL_DAYS = 20
 ML_HISTORY_BARS = 120          # 计算 pooled ML 特征所需的日线长度（ma60 + 余量）
 ML_PROMOTION_MIN_DAYS = 20     # ML 分进入风格内排序前所需的成熟信号日
 ML_PROMOTION_MIN_RANK_IC = 0.02
+LAYA_HORIZONS = (1, 5)          # 1 日窗口不重叠，作为门槛口径；5 日仅作参考
+LAYA_PROMOTION_MIN_DAYS = 20
+LAYA_PROMOTION_MIN_RANK_IC = 0.02
+LAYA_MIN_CODES_PER_DAY = 8
 PROMOTION_MIN_EXCESS_5D = 0.003
 
 SCHEMA = (
@@ -351,7 +355,7 @@ def _legacy_candidates(main_db: str, since: str) -> pd.DataFrame:
 
 
 def evaluate(*, db_path: str = None, adjusted_db: str = None, main_db: str = None,
-             horizons=(5, 20), since: str = None, panel=None) -> dict:
+             horizons=(5, 20), since: str = None, panel=None, laya_dir: str = None) -> dict:
     """按风格汇总已成熟样本的扣费收益，并与等权股票池、现有选股器对比。"""
     from data import adjusted_daily
     with closing(connect(db_path, readonly=True)) as conn:
@@ -386,6 +390,7 @@ def evaluate(*, db_path: str = None, adjusted_db: str = None, main_db: str = Non
                 "days_beating_universe": float((daily["excess"] > 0).mean()),
             }
     result["ml"] = _ml_rank_ic(db_path, panel, horizons, since)
+    result["laya_text"] = _laya_text_rank_ic(laya_dir, panel, since)
     for style, info in result["styles"].items():
         five = info.get("5d") or {}
         legacy = (result["styles"].get("legacy_picker") or {}).get("5d") or {}
@@ -422,6 +427,72 @@ def _ml_rank_ic(db_path, panel, horizons, since) -> dict:
     return out
 
 
+def _laya_text_scores(laya_dir: str = None, since: str = None) -> pd.DataFrame:
+    """读取盘后 Laya 个股新闻情绪（data/laya/text_sentiment_<date>.json）。
+
+    情绪分 = (利好条数 - 利空条数) / 已评条数；无新闻的股票不计入。文件在当日 16:05
+    收盘后生成，与“t 日收盘信号、t+1 开盘买入”的口径一致。
+    """
+    import glob
+    folder = laya_dir or os.path.join(DATA_DIR, "laya")
+    rows = []
+    for path in sorted(glob.glob(os.path.join(folder, "text_sentiment_????-??-??.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError) as exc:
+            logger.warning("Laya 情绪文件无法读取 %s: %s", os.path.basename(path), exc)
+            continue
+        date = str(payload.get("date") or "")
+        if not date or (since and date < since):
+            continue
+        for code, s in (payload.get("per_stock") or {}).items():
+            pos, neu, neg = (int(s.get(k) or 0) for k in ("positive", "neutral", "negative"))
+            if pos + neu + neg:
+                rows.append((date, str(code), (pos - neg) / (pos + neu + neg)))
+    return pd.DataFrame(rows, columns=["date", "code", "score"])
+
+
+def _laya_text_rank_ic(laya_dir, panel, since) -> dict:
+    """Laya 个股新闻情绪与扣费前瞻收益的逐日 RankIC、利空组超额，以及与当日涨跌的相关。
+
+    same_day_rank_ic 用来识别“新闻只是在复述当天行情”：若它很高而前瞻 IC 来自反转/动量，
+    情绪分就不是独立信息。
+    """
+    scores = _laya_text_scores(laya_dir, since)
+    out = {}
+    if scores.empty:
+        return out
+
+    def daily_ic(frame, col):
+        ics = [g["score"].corr(g[col], method="spearman") for _, g in frame.groupby("date")
+               if len(g) >= LAYA_MIN_CODES_PER_DAY and g["score"].nunique() > 1]
+        return [ic for ic in ics if pd.notna(ic)]
+
+    same = (panel["close"] / panel["close"].shift(1) - 1).stack().rename("same").reset_index()
+    same.columns = ["date", "code", "same"]
+    ics = daily_ic(scores.merge(same, on=["date", "code"]).dropna(subset=["same"]), "same")
+    if ics:
+        out["same_day_rank_ic"] = float(np.mean(ics))
+    for h in LAYA_HORIZONS:
+        fwd = (sp.forward_returns(panel, h) - ROUND_TRIP_COST).stack().rename("ret").reset_index()
+        fwd.columns = ["date", "code", "ret"]
+        merged = scores.merge(fwd, on=["date", "code"], how="inner").dropna(subset=["ret"])
+        ics = daily_ic(merged, "ret")
+        if not ics:
+            continue
+        merged["excess"] = merged["ret"] - merged.groupby("date")["ret"].transform("mean")
+        neg = merged[merged["score"] < 0]
+        out[f"{h}d"] = {"signal_days": len(ics), "mean_rank_ic": float(np.mean(ics)),
+                        "positive_share": float(np.mean([ic > 0 for ic in ics])),
+                        "negative_picks": int(len(neg)),
+                        "negative_excess": float(neg["excess"].mean()) if len(neg) else None}
+    gate = out.get("1d") or {}
+    out["promotion_ready"] = bool(gate.get("signal_days", 0) >= LAYA_PROMOTION_MIN_DAYS
+                                  and gate.get("mean_rank_ic", 0) >= LAYA_PROMOTION_MIN_RANK_IC)
+    return out
+
+
 def format_report(report: dict) -> str:
     if report.get("status") != "ok":
         return "风格影子暂无可评估样本"
@@ -445,4 +516,18 @@ def format_report(report: dict) -> str:
         ready = " ✅达到排序门槛(需人工确认)" if ml.get("promotion_ready") else ""
         lines.append("- 池内 ML 分(影子): " + " | ".join(parts) + ready)
         lines.append(f"ML 排序门槛: 5日成熟信号≥{ML_PROMOTION_MIN_DAYS}天且 RankIC≥{ML_PROMOTION_MIN_RANK_IC}。")
+    laya = report.get("laya_text") or {}
+    parts = []
+    for h in LAYA_HORIZONS:
+        m = laya.get(f"{h}d")
+        if m:
+            neg = ("" if m["negative_excess"] is None else
+                   f" 利空组{m['negative_picks']}只超额{m['negative_excess']*100:+.2f}%")
+            parts.append(f"{h}日: {m['signal_days']}天 RankIC {m['mean_rank_ic']:+.3f}（为正 {m['positive_share']:.0%}）{neg}")
+    if parts:
+        ready = " ✅达到门槛(需人工确认)" if laya.get("promotion_ready") else ""
+        same = (f"；与当日涨跌 RankIC {laya['same_day_rank_ic']:+.3f}" if "same_day_rank_ic" in laya else "")
+        lines.append("- Laya 新闻情绪(影子): " + " | ".join(parts) + same + ready)
+        lines.append(f"Laya 门槛: 1日(不重叠)信号≥{LAYA_PROMOTION_MIN_DAYS}天且 RankIC≥{LAYA_PROMOTION_MIN_RANK_IC}；"
+                     "与当日涨跌高度相关时需先排除“复述行情”。")
     return "\n".join(lines)

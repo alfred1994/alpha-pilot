@@ -168,6 +168,43 @@ class ShadowRunTests(unittest.TestCase):
             self.assertTrue(report["ml"]["promotion_ready"])
             self.assertIn("池内 ML 分", ss.format_report(report))
 
+    def test_laya_text_sentiment_rank_ic_and_gate(self):
+        import json
+        panel = synthetic_panel()
+        dates = list(panel["close"].index)
+        codes = list(panel["close"].columns)[:20]
+        fwd1 = sp.forward_returns(panel, 1)
+        with tempfile.TemporaryDirectory() as folder:
+            laya_dir = os.path.join(folder, "laya")
+            os.makedirs(laya_dir)
+            for d in dates[-40:-15]:  # 25 个信号日：利好条数随次日真实收益单调增加
+                order = fwd1.loc[d, codes].rank().astype(int)
+                per_stock = {c: {"positive": int(order[c]), "neutral": 1, "negative": int(21 - order[c]),
+                                 "news_count": 22} for c in codes}
+                per_stock["600099"] = {"positive": 0, "neutral": 0, "negative": 0, "news_count": 0}  # 无新闻不计
+                with open(os.path.join(laya_dir, f"text_sentiment_{d}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"date": d, "per_stock": per_stock}, f)
+            with open(os.path.join(laya_dir, "text_sentiment_latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"date": dates[-40], "per_stock": {}}, f)  # latest 副本不得重复计数
+            db = os.path.join(folder, "shadow.db")
+            with closing(ss.connect(db)) as conn:
+                conn.execute("INSERT INTO style_candidates VALUES (?,?,?,?,?,?)",
+                             (dates[-40], "factor_top", codes[0], 1, 1.0, "{}"))
+                conn.commit()
+            report = ss.evaluate(db_path=db, main_db=os.path.join(folder, "none.db"), panel=panel,
+                                 horizons=(5,), laya_dir=laya_dir)
+        laya = report["laya_text"]
+        self.assertEqual(laya["1d"]["signal_days"], 25)
+        self.assertGreater(laya["1d"]["mean_rank_ic"], 0.9)
+        self.assertLess(laya["1d"]["negative_excess"], 0)
+        self.assertIn("5d", laya)
+        self.assertIn("same_day_rank_ic", laya)
+        self.assertTrue(laya["promotion_ready"])
+        self.assertIn("Laya 新闻情绪", ss.format_report(report))
+
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(ss._laya_text_rank_ic(empty, panel, None), {})
+
     def test_latest_report_calendar(self):
         self.assertEqual(ss.latest_report(datetime(2026, 11, 2)), "2026-3")
         self.assertEqual(ss.latest_report(datetime(2026, 9, 1)), "2026-2")
