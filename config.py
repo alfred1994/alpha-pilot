@@ -108,6 +108,7 @@ STYLE_POSITION_WEIGHT = float(os.environ.get("STYLE_POSITION_WEIGHT", "0.05"))  
 STYLE_MAX_TOTAL_EXPOSURE = float(os.environ.get("STYLE_MAX_TOTAL_EXPOSURE", "0.60"))  # 股票总仓位上限
 STYLE_HOLD_DAYS = int(os.environ.get("STYLE_HOLD_DAYS", "10"))                   # 初始持有期；之后由 data/style_allocation.json 自动调整
 STYLE_MAX_DAILY_BUYS = int(os.environ.get("STYLE_MAX_DAILY_BUYS", "3"))          # 每个交易日最多新开仓数，分批建仓让到期日错开
+STYLE_STOP_COOLDOWN_DAYS = int(os.environ.get("STYLE_STOP_COOLDOWN_DAYS", "5"))  # 止损/移动止损卖出后 N 个交易日内不再买回同一只；0 关闭
 STYLE_MAX_VETO_REVIEWS = int(os.environ.get("STYLE_MAX_VETO_REVIEWS", "6"))      # 每轮最多送 LLM 否决复核的候选数
 STYLE_VETO_TIMEOUT = int(os.environ.get("STYLE_VETO_TIMEOUT", "60"))             # 单次否决复核超时(秒)
 STYLE_AUTO_TUNE = os.environ.get("STYLE_AUTO_TUNE", "1") == "1"                  # 盘后按影子证据自动调风格名额/持有期
@@ -120,6 +121,8 @@ for _name, _value, _lo, _hi in (
         raise ValueError(f"{_name} 必须在 [{_lo}, {_hi}] 内")
 if STYLE_HOLD_DAYS < 1 or STYLE_MAX_DAILY_BUYS < 1 or STYLE_MAX_VETO_REVIEWS < 1 or STYLE_VETO_TIMEOUT < 5:
     raise ValueError("STYLE_HOLD_DAYS/STYLE_MAX_DAILY_BUYS/STYLE_MAX_VETO_REVIEWS 需≥1，STYLE_VETO_TIMEOUT 需≥5")
+if STYLE_STOP_COOLDOWN_DAYS < 0:
+    raise ValueError("STYLE_STOP_COOLDOWN_DAYS 需≥0")
 # 同一交易日同一股票的 LLM HOLD 结论复用窗口(秒)；输入未实质变化时不重复调用。
 # 只复用 HOLD，BUY/SELL 每次都重新判断。0 表示关闭复用。
 LLM_HOLD_REUSE_SECONDS = int(os.environ.get("LLM_HOLD_REUSE_SECONDS", "3600"))

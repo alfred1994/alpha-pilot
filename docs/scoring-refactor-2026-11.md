@@ -255,3 +255,19 @@ MAX_POSITIONS=12
 - 停止自动调整、保留当前分配：设置 `STYLE_AUTO_TUNE=0`。
 - 回到保守仓位：设置 `MAX_POSITIONS=5`、`STYLE_POSITION_WEIGHT=0.04`、`STYLE_MAX_TOTAL_EXPOSURE=0.30`。超出新上限的持仓不会被强制卖出，只是不再开新仓，直到持仓数回落。
 - 整体回退旧路径：见 §7.5。
+
+## 9. 止损冷却期（2026-11-27）
+
+**问题。** 11-06 至 11-26 风格池实盘共 10 次止损/移动止损，合计约 -3,730 元。其中 3 只在止损后被立刻买回：诺普信 11-12 09:52 止损、10:02 买回，11-18 10:16 止损、10:32 再买回，11-25 第三次止损，累计 -1,065；诚志股份 11-19 止损后 29 分钟由 `factor_top` 买回；皖维高新 11-20 止损、11-25 买回。原因是风格池按上一收盘的因子分选股，盘中止损不会改变因子分（这几只都是 100 分）。
+
+**行为。** 预检阶段（在送 LLM 复核之前）读取交易表，最近 `STYLE_STOP_COOLDOWN_DAYS` 个交易日内（含当日）卖出理由含“止损”的股票（包括止损触发和移动止损），记为 `HOLD_STOP_COOLDOWN(止损后第N个交易日/冷却K)`，拒绝层为 `stop_cooldown`，不会占用复核名额。持有期满卖出的不受影响。读库失败时只告警、本轮不做冷却过滤，不会因此阻断全部开仓。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `STYLE_STOP_COOLDOWN_DAYS` | 5 | 冷却交易日数，`0` 关闭 |
+
+**验证。**
+- `tests/test_style_live_mode.py` 的 `test_recent_stop_out_blocks_rebuy_before_llm` 与 `StopCooldownLookupTest`。
+- 上线后首个出现止损的交易日，检查 `candidate_outcomes.hold_reason` 有 `HOLD_STOP_COOLDOWN` 前缀，且同日同代码没有 BUY。
+
+**回滚。** 在 `~/.hermes/.env` 中设置 `STYLE_STOP_COOLDOWN_DAYS=0`，然后执行 `systemctl --user restart alpha-pilot-auto.service`。

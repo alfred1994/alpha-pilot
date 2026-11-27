@@ -217,7 +217,7 @@ class VetoReviewTest(unittest.TestCase):
 
 
 class StyleOrdersTest(unittest.TestCase):
-    def build(self, scored, *, account=None, reviewer=None, directive=None, allocation=None):
+    def build(self, scored, *, account=None, reviewer=None, directive=None, allocation=None, stop_outs=None):
         plan = plan_stub()
         calls = []
 
@@ -225,7 +225,8 @@ class StyleOrdersTest(unittest.TestCase):
             calls.append(candidate["code"])
             return {"veto": False, "failed": False, "category": "none", "evidence": "", "confidence": 0.6,
                     "reasoning": "未发现否决事实", "decision_id": 7}
-        with patch.object(pipeline, "_refresh_signal_prices", no_refresh):
+        with patch.object(pipeline, "_refresh_signal_prices", no_refresh), \
+                patch.object(pipeline, "_recent_stop_out_days", return_value=dict(stop_outs or {})):
             pipeline._style_pool_orders(plan, scored, directive=directive or {"valid_for_date": True},
                                         regime="bear", remaining=lambda: 300, account=account or FakeAccount(),
                                         reviewer=reviewer or default_reviewer,
@@ -298,10 +299,48 @@ class StyleOrdersTest(unittest.TestCase):
         self.assertEqual((plan.orders, calls), ([], []))
         self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_BUY_BUDGET(今日已开3/上限3)"))
 
+    def test_recent_stop_out_blocks_rebuy_before_llm(self):
+        # 生产 11-12/11-18：诺普信止损后 10~16 分钟内被同一风格池按因子分 100 买回
+        plan, calls = self.build([scored_item("600001", 100), scored_item("600002", 85)],
+                                 stop_outs={"600001": 0})
+        self.assertEqual(calls, ["600002"])
+        self.assertEqual([o.code for o in plan.orders], ["600002"])
+        self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_STOP_COOLDOWN("))
+        self.assertEqual(_denial_layer("HOLD", plan.hold_reasons["600001"], ""), "stop_cooldown")
+
     def test_stale_directive_blocks_before_llm(self):
         plan, calls = self.build([scored_item("600001", 80)], directive={"valid_for_date": False})
         self.assertEqual(calls, [])
         self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_STALE_DIRECTIVE"))
+
+
+class StopCooldownLookupTest(unittest.TestCase):
+    DAYS = ["20261116", "20261117", "20261118", "20261119", "20261120", "20261123", "20261124", "20261125"]
+
+    def lookup(self, trades, *, today="2026-11-25", cooldown=5):
+        from data.database import Database
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "quant.db")
+            with Database(db_path=db_path) as db:
+                for t in trades:
+                    db.insert_trade(t)
+            with patch("scheduler.market_calendar.get_trading_days",
+                       side_effect=lambda s, e: [d for d in self.DAYS if s.replace("-", "") <= d <= e.replace("-", "")]):
+                return pipeline._recent_stop_out_days(today, cooldown_days=cooldown, db_path=db_path)
+
+    def test_only_stop_loss_sells_inside_window_count(self):
+        trades = [
+            {"code": "600063", "action": "SELL", "reason": "止损触发(-8.2%) 止损价=4.40", "created_at": "2026-11-20T09:30:00"},
+            {"code": "002215", "action": "SELL", "reason": "移动止损(-10.0% from peak)", "created_at": "2026-11-25T14:06:00"},
+            {"code": "601997", "action": "SELL", "reason": "持有期满: 已持有10个交易日(≥10)", "created_at": "2026-11-24T09:31:00"},
+            {"code": "000301", "action": "SELL", "reason": "止损触发(-8.7%)", "created_at": "2026-11-16T09:30:00"},
+            {"code": "600546", "action": "BUY", "reason": "风格池[oversold_rebound] 止损后复核", "created_at": "2026-11-24T09:30:00"},
+        ]
+        self.assertEqual(self.lookup(trades), {"600063": 3, "002215": 0})
+
+    def test_zero_cooldown_disables_lookup(self):
+        trades = [{"code": "600063", "action": "SELL", "reason": "止损触发", "created_at": "2026-11-25T09:30:00"}]
+        self.assertEqual(self.lookup(trades, cooldown=0), {})
 
 
 class HeldDaysTest(unittest.TestCase):
@@ -340,6 +379,7 @@ class FastScanStyleModeTest(unittest.TestCase):
             stack.enter_context(patch("strategy.market_regime.get_regime_history", return_value=[regime]))
             stack.enter_context(patch("strategy.directive.get_effective_trade_policy", return_value=directive))
             stack.enter_context(patch.object(pipeline, "_refresh_signal_prices", refresh))
+            stack.enter_context(patch.object(pipeline, "_recent_stop_out_days", return_value={}))
             stack.enter_context(patch("execution.paper_account.PaperAccount", return_value=account))
             stack.enter_context(patch("strategy.llm_veto.review", side_effect=reviewer))
             stack.enter_context(patch("strategy.shadow_eval.expire_stale_ab_tests"))

@@ -24,7 +24,7 @@ import time
 import logging
 import hashlib
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from scheduler.market_calendar import _now_bj
 from data.quote_validation import validate_quote
 from dataclasses import dataclass, field
@@ -374,7 +374,7 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
     """
     from config import (MAX_POSITIONS, STYLE_MAX_DAILY_BUYS, STYLE_MAX_TOTAL_EXPOSURE,
                         STYLE_MAX_VETO_REVIEWS, STYLE_MIN_FACTOR_SCORE, STYLE_POSITION_WEIGHT,
-                        STYLE_VETO_TIMEOUT)
+                        STYLE_STOP_COOLDOWN_DAYS, STYLE_VETO_TIMEOUT)
     from strategy import llm_veto
     from strategy.style_allocator import load_allocation
     from strategy.style_candidates import at_limit_up, select_style_candidates
@@ -404,6 +404,8 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
     daily_left = STYLE_MAX_DAILY_BUYS - bought_today
     buy_budget = max(0, min(daily_left, slots_by_exposure, MAX_POSITIONS - len(positions)))
     allocation = allocation or load_allocation()
+    stop_outs = _recent_stop_out_days(date, cooldown_days=STYLE_STOP_COOLDOWN_DAYS,
+                                      db_path=getattr(account, "db_path", None))
 
     eligible = []
     for s in scored:
@@ -411,6 +413,9 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
         price = float(s.get("latest_price") or 0)
         if code in positions:
             plan.hold_reasons[code] = "HOLD_ALREADY_HELD(已持有)"
+        elif code in stop_outs:
+            plan.hold_reasons[code] = (f"HOLD_STOP_COOLDOWN(止损后第{stop_outs[code]}个交易日"
+                                       f"/冷却{STYLE_STOP_COOLDOWN_DAYS})")
         elif not s.get("signal_price_available") or price <= 0:
             plan.hold_reasons[code] = "HOLD_SIGNAL_QUOTE(信号时点实时行情缺失或过期)"
         elif at_limit_up(code, price, s.get("signal_prev_close")):
@@ -495,6 +500,38 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
             decision_id=verdict.get("decision_id"),
         ))
         buys += 1
+
+
+def _recent_stop_out_days(today: str, *, cooldown_days: int, db_path: str = None) -> Dict[str, int]:
+    """近 cooldown_days 个交易日内因止损/移动止损卖出的股票 → 卖出后已过的交易日数（当日为 0）。
+
+    风格池按收盘因子分选股，止损后因子分往往不变，没有冷却会在同一天把刚止损的股票买回。
+    查询失败时返回空并告警：冷却是附加保护，不应因读库异常阻断全部开仓。
+    """
+    if cooldown_days <= 0:
+        return {}
+    try:
+        from data.database import Database
+        from scheduler.market_calendar import get_trading_days
+        days = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in get_trading_days(
+            (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=cooldown_days * 3 + 10)).strftime("%Y-%m-%d"),
+            today)]
+        if not days or days[-1] != today:
+            days.append(today)
+        window = days[-cooldown_days:]
+        with Database(db_path=db_path, readonly=True) as db:
+            trades = db.get_trades(start_date=window[0], end_date=today, limit=500)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[快链路-风格池] 止损冷却查询失败，本轮不做冷却过滤: %s", exc)
+        return {}
+    out = {}
+    for t in trades:
+        day = str(t.get("created_at") or "")[:10]
+        if str(t.get("action") or "").upper() != "SELL" or "止损" not in str(t.get("reason") or ""):
+            continue
+        if day in window:
+            out.setdefault(str(t.get("code")), len(window) - 1 - window.index(day))
+    return out
 
 
 def held_trading_days(buy_date: str, today: str) -> Optional[int]:

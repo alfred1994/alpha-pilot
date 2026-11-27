@@ -15,6 +15,7 @@ router = APIRouter()
 LAYERS = {
     "score_gate": "评分不足", "ranking_gate": "判断名额限制",
     "llm": "模型判断阶段", "buy_budget": "买入预算不足",
+    "stop_cooldown": "止损冷却期",
     "hold_unknown": "观望原因未分类", "legacy_unknown": "历史原因未知",
     "": "未记录拒绝层",
 }
