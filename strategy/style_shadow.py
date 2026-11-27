@@ -38,6 +38,13 @@ PROMOTION_MIN_SIGNAL_DAYS = 20
 ML_HISTORY_BARS = 120          # 计算 pooled ML 特征所需的日线长度（ma60 + 余量）
 ML_PROMOTION_MIN_DAYS = 20     # ML 分进入风格内排序前所需的成熟信号日
 ML_PROMOTION_MIN_RANK_IC = 0.02
+# v2（相对价位 + 5 日超额标签）在 2026-11-27 回放后事先定下的前向门槛：10 日口径（与实盘持有期一致），
+# 成熟信号≥20 天、RankIC≥0.02、且每 10 天取一个样本的不重叠 t≥2。不按前向结果再调整。
+ML_V2_HORIZONS = (5, 10, 20)
+ML_V2_GATE_HORIZON = 10
+ML_V2_MIN_DAYS = 20
+ML_V2_MIN_RANK_IC = 0.02
+ML_V2_MIN_T = 2.0
 LAYA_HORIZONS = (1, 5)          # 1 日窗口不重叠，作为门槛口径；5 日仅作参考
 LAYA_PROMOTION_MIN_DAYS = 20
 LAYA_PROMOTION_MIN_RANK_IC = 0.02
@@ -59,6 +66,8 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS fundamentals (code TEXT PRIMARY KEY, report TEXT, fetched_at TEXT,
         roe REAL, np_yoy REAL, rev_yoy REAL, gross_margin REAL, debt_ratio REAL, cash_content REAL)""",
     """CREATE TABLE IF NOT EXISTS ml_scores (date TEXT, code TEXT, score REAL, model_version TEXT,
+        PRIMARY KEY (date, code)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS ml_scores_v2 (date TEXT, code TEXT, score REAL, model_version TEXT,
         PRIMARY KEY (date, code)) WITHOUT ROWID""",
 )
 
@@ -308,6 +317,12 @@ def run_daily(*, date: str = None, client=None, adjusted_db: str = None, db_path
         except Exception as exc:  # noqa: BLE001 - ML 影子失败不影响风格池
             logger.warning("风格池 ML 影子打分失败: %s", exc)
             ml = {"status": "error", "reason": type(exc).__name__}
+        try:
+            from strategy import style_ml_v2
+            ml_v2 = style_ml_v2.record(conn, panel, asof, pool_codes)
+        except Exception as exc:  # noqa: BLE001 - v2 影子失败不影响风格池与 v1
+            logger.warning("风格池 ML v2 影子打分失败: %s", exc)
+            ml_v2 = {"status": "error", "reason": type(exc).__name__}
 
         conn.execute("DELETE FROM style_candidates WHERE date=?", (asof,))
         for style, frame in pools.items():
@@ -331,7 +346,7 @@ def run_daily(*, date: str = None, client=None, adjusted_db: str = None, db_path
             "pools": {style: int(len(frame)) for style, frame in pools.items()},
             "active_factors": {k: round(v["weight"], 3) for k, v in weights.items() if v.get("weight")},
             "market_exposure_cap": exposure["cap"] if exposure else None, "external": external,
-            "ml": ml,
+            "ml": ml, "ml_v2": ml_v2,
         }
         conn.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)",
                      (asof, now.isoformat(timespec="seconds"), json.dumps(summary, ensure_ascii=False)))
@@ -390,6 +405,7 @@ def evaluate(*, db_path: str = None, adjusted_db: str = None, main_db: str = Non
                 "days_beating_universe": float((daily["excess"] > 0).mean()),
             }
     result["ml"] = _ml_rank_ic(db_path, panel, horizons, since)
+    result["ml_v2"] = _ml_v2_rank_ic(db_path, panel, since)
     result["laya_text"] = _laya_text_rank_ic(laya_dir, panel, since)
     for style, info in result["styles"].items():
         five = info.get("5d") or {}
@@ -424,6 +440,35 @@ def _ml_rank_ic(db_path, panel, horizons, since) -> dict:
     gate = out.get("5d") or {}
     out["promotion_ready"] = bool(gate.get("signal_days", 0) >= ML_PROMOTION_MIN_DAYS
                                   and gate.get("mean_rank_ic", 0) >= ML_PROMOTION_MIN_RANK_IC)
+    return out
+
+
+def _ml_v2_rank_ic(db_path, panel, since) -> dict:
+    """v2 影子分的池内 RankIC；门槛口径为 10 日，t 值每 10 天取一个样本以避免持有期重叠。"""
+    with closing(connect(db_path, readonly=True)) as conn:
+        has_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ml_scores_v2'").fetchone()
+        scores = pd.read_sql_query("SELECT date, code, score FROM ml_scores_v2" + (" WHERE date>=?" if since else ""),
+                                   conn, params=(since,) if since else ()) if has_table else pd.DataFrame()
+    out = {}
+    if scores.empty:
+        return out
+    for h in ML_V2_HORIZONS:
+        fwd = (sp.forward_returns(panel, h) - ROUND_TRIP_COST).stack().rename("ret").reset_index()
+        fwd.columns = ["date", "code", "ret"]
+        merged = scores.merge(fwd, on=["date", "code"], how="inner").dropna(subset=["ret"])
+        daily = pd.Series({d: g["score"].corr(g["ret"], method="spearman") for d, g in merged.groupby("date")
+                           if len(g) >= 10 and g["score"].nunique() > 1}, dtype=float).dropna().sort_index()
+        if daily.empty:
+            continue
+        sparse = daily.iloc[::h]
+        t_stat = (float(sparse.mean() / sparse.std(ddof=1) * np.sqrt(len(sparse)))
+                  if len(sparse) > 2 and sparse.std(ddof=1) > 0 else None)
+        out[f"{h}d"] = {"signal_days": int(len(daily)), "mean_rank_ic": float(daily.mean()),
+                        "positive_share": float((daily > 0).mean()), "t_nonoverlap": t_stat}
+    gate = out.get(f"{ML_V2_GATE_HORIZON}d") or {}
+    out["promotion_ready"] = bool(gate.get("signal_days", 0) >= ML_V2_MIN_DAYS
+                                  and gate.get("mean_rank_ic", 0) >= ML_V2_MIN_RANK_IC
+                                  and (gate.get("t_nonoverlap") or 0) >= ML_V2_MIN_T)
     return out
 
 
@@ -516,6 +561,15 @@ def format_report(report: dict) -> str:
         ready = " ✅达到排序门槛(需人工确认)" if ml.get("promotion_ready") else ""
         lines.append("- 池内 ML 分(影子): " + " | ".join(parts) + ready)
         lines.append(f"ML 排序门槛: 5日成熟信号≥{ML_PROMOTION_MIN_DAYS}天且 RankIC≥{ML_PROMOTION_MIN_RANK_IC}。")
+    v2 = report.get("ml_v2") or {}
+    parts = [f"{h}日: {m['signal_days']}天 RankIC {m['mean_rank_ic']:+.3f}（为正 {m['positive_share']:.0%}"
+             + (f"，不重叠t {m['t_nonoverlap']:+.1f}" if m.get("t_nonoverlap") is not None else "") + "）"
+             for h in ML_V2_HORIZONS if (m := v2.get(f"{h}d"))]
+    if parts:
+        ready = " ✅达到排序门槛(需人工确认)" if v2.get("promotion_ready") else ""
+        lines.append("- 池内 ML v2 分(影子，相对价位+5日标签): " + " | ".join(parts) + ready)
+        lines.append(f"ML v2 门槛: {ML_V2_GATE_HORIZON}日成熟信号≥{ML_V2_MIN_DAYS}天、RankIC≥{ML_V2_MIN_RANK_IC}"
+                     f"且不重叠 t≥{ML_V2_MIN_T}。")
     laya = report.get("laya_text") or {}
     parts = []
     for h in LAYA_HORIZONS:
