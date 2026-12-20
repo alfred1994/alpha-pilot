@@ -1,15 +1,18 @@
 """股票 → 证监会行业分类的本地缓存（风格池行业集中度上限使用）。
 
-盘中只读 ``data/industry_map.json``，绝不联网；缓存由盘后任务调用
-``refresh_industry_map`` 更新（Baostock ``query_stock_industry``，一次请求全市场）。
-行业归属极少变化，默认 7 天内不重复拉取。缺失或读取失败时返回空表，
-调用方把"行业未知"的股票视为不受限。
+盘中只读 ``data/industry_map.json``，绝不联网。盘后由 ``refresh_industry_map`` 只为
+“当前持仓 + 最新风格池”里缓存缺失的代码补行业（Baostock 逐只查询）并合并写入。
+不拉全市场：生产服务器上全量请求会被服务端中途断会话，返回残缺数据。
+行业归属极少变化，已缓存的代码不重复查询，也永不被残缺结果覆盖。
+缺失或读取失败时，调用方把“行业未知”的股票视为不受限。
 """
 import json
 import logging
 import os
+import sqlite3
 import time
-from typing import Dict, Optional
+from contextlib import closing
+from typing import Dict, Iterable, List, Optional
 
 logger = logging.getLogger("data.industry_map")
 
@@ -37,27 +40,57 @@ def load_industry_map(path: str = None) -> Dict[str, str]:
     return mapping
 
 
-def refresh_industry_map(path: str = None, *, max_age_days: float = 7, force: bool = False,
-                         fetch=None) -> Optional[int]:
-    """缓存过期（或 force）时重新拉取并原子写入；返回写入条数，未更新/失败返回 None。"""
+def live_codes() -> List[str]:
+    """需要行业的代码：当前持仓 + 最新风格池（STYLE_LIVE_STYLES）候选。读取失败的部分跳过。"""
+    from config import STYLE_LIVE_STYLES
+    codes = set()
+    try:
+        from execution.paper_account import PaperAccount
+        codes.update(str(c) for c in (PaperAccount().positions or {}))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取持仓失败，行业缓存只覆盖风格池: %s", exc)
+    try:
+        from strategy.style_shadow import STYLE_SHADOW_DB
+        marks = ",".join("?" * len(STYLE_LIVE_STYLES))
+        with closing(sqlite3.connect(f"file:{STYLE_SHADOW_DB}?mode=ro", uri=True, timeout=30)) as conn:
+            codes.update(r[0] for r in conn.execute(
+                f"SELECT DISTINCT code FROM style_candidates WHERE style IN ({marks}) "
+                f"AND date=(SELECT MAX(date) FROM style_candidates)", tuple(STYLE_LIVE_STYLES)))
+    except sqlite3.Error as exc:
+        logger.warning("读取风格池失败，行业缓存只覆盖持仓: %s", exc)
+    return sorted(codes)
+
+
+def refresh_industry_map(codes: Iterable[str], path: str = None, *, fetch=None) -> Optional[int]:
+    """为 codes 中缓存缺失的代码补行业并合并写入；返回新增条数，没有缺口返回 0，整体拉取失败返回 None。
+
+    只增不删：拉取不全或出错时已有缓存原样保留，缺口留到下次盘后再补。
+    """
     path = path or INDUSTRY_MAP_PATH
-    if not force and os.path.exists(path) and time.time() - os.path.getmtime(path) < max_age_days * 86400:
-        return None
+    mapping = dict(load_industry_map(path))
+    missing = sorted({str(c) for c in codes if len(str(c)) == 6 and str(c).isdigit()} - set(mapping))
+    if not missing:
+        return 0
     if fetch is None:
         from data.history import query_baostock_stock_industry as fetch
-    result = fetch()
-    rows = (result or {}).get("data") or []
-    mapping = {}
-    for row in rows:  # [updateDate, code(sh.600000), code_name, industry, classification]
-        code, industry = str(row[1]).split(".")[-1], str(row[3]).strip()
-        if len(code) == 6 and industry:
-            mapping[code] = industry
-    if not mapping:
-        logger.warning("行业分类拉取失败或为空，保留旧缓存: %s", (result or {}).get("error_msg", ""))
+    bs_codes = [("sh." if c.startswith(("5", "6", "9")) else "sz.") + c for c in missing]
+    result = fetch(bs_codes)
+    if result is None:
+        logger.warning("行业分类拉取失败，保留旧缓存，缺口%s只", len(missing))
         return None
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "source": "baostock:证监会行业分类",
-                   "industries": mapping}, f, ensure_ascii=False)
-    os.replace(tmp, path)
-    return len(mapping)
+    added = {}
+    for row in result.get("data") or []:  # [updateDate, code(sh.600000), code_name, industry, classification]
+        code, industry = str(row[1]).split(".")[-1], str(row[3]).strip()
+        if code in missing and industry:
+            added[code] = industry
+    left = sorted(set(missing) - set(added))
+    if left:
+        logger.warning("行业仍缺%s只(拉取失败或无分类): %s", len(left), left[:10])
+    if added:
+        mapping.update(added)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "source": "baostock:证监会行业分类",
+                       "industries": mapping}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    return len(added)
