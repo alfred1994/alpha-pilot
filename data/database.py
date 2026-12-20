@@ -45,7 +45,7 @@ class Database:
             db.get_kline_cached("600519", "2024-01-01", "2024-12-31", source_func)
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: str = None, readonly: bool = False):
         self.db_path = db_path or DB_PATH
