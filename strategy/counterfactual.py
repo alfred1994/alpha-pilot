@@ -188,8 +188,12 @@ def evaluate_candidate_outcomes(limit: int = 1000, db_path: str = None,
     try:
         from data.database import Database
         with Database(db_path=db_path) as db:
-            # 以已落库行情的最新日期（而非墙上时钟）衡量样本年龄，数据中断不会误判终态。
+            # 以两个行情库中较新的最新日期（而非墙上时钟）衡量样本年龄：数据中断不会误判终态，
+            # 单个库停更也不会推迟终态。
             as_of = db.conn.execute("SELECT MAX(date) FROM k_daily").fetchone()[0]
+            if adjusted is not None:
+                adjusted_max = adjusted.execute("SELECT MAX(date) FROM bars").fetchone()[0]
+                as_of = max(filter(None, (as_of, adjusted_max)), default=None)
             after_id = 0
             while True:
                 observations = db.get_candidate_outcomes(
@@ -213,11 +217,16 @@ def _evaluate_one(db, adjusted, observation: Dict, result: Dict[str, int], as_of
     updates = {}
     future = []
     if entry_price > 0:
-        rows = db.get_k_daily(observation["code"], observation["observation_date"], "2999-12-31")
-        future = [row for row in rows if str(row.get("date") or "") > observation["observation_date"]]
-        if not future and adjusted is not None:
-            entry_price, future = _adjusted_future(
+        # 优先复权库（链式复权，口径正确且覆盖全市场）；库不可用或观察日无 bar 时才回退
+        # k_daily（等差前复权，部分标的已停更）。
+        if adjusted is not None:
+            adjusted_entry, future = _adjusted_future(
                 adjusted, observation["code"], observation["observation_date"], entry_price)
+            if future:
+                entry_price = adjusted_entry
+        if not future:
+            rows = db.get_k_daily(observation["code"], observation["observation_date"], "2999-12-31")
+            future = [row for row in rows if str(row.get("date") or "") > observation["observation_date"]]
 
     if future:
         total_cost = float(observation.get("fee_rate") or 0) + 2 * float(

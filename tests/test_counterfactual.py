@@ -71,7 +71,7 @@ def main():
             assert_true(observations[1]["entry_price"] == 10.2 and observations[1]["action"] == "BUY", "后续价格和动作不污染首次样本")
             assert_true(observations[0]["denial_layer"] == "llm", "拒绝层按扫描时事实持久化")
 
-        result = evaluate_candidate_outcomes(db_path=db_path)
+        result = evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=db_path + ".none")
         assert_true(result["updated"] == 2 and result["matured"] == 0, "未满五日只回填已成熟的短周期")
         with Database(db_path=db_path) as db:
             observation = db.get_candidate_outcomes()[0]
@@ -85,7 +85,7 @@ def main():
                 "high": 10.68, "low": 10.55, "close": 10.6, "volume": 1000,
                 "amount": 10000, "turn": 1, "pctChg": 1,
             }], source="test")
-        result = evaluate_candidate_outcomes(db_path=db_path)
+        result = evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=db_path + ".none")
         assert_true(result["updated"] == 2 and result["matured"] == 2, "T+5成熟后补充标签和五日极值")
         with Database(db_path=db_path) as db:
             observation = db.get_candidate_outcomes()[0]
@@ -105,11 +105,11 @@ def main():
             })
         with Database(db_path=db_path) as db:
             db.insert_k_daily(rows, source="test")
-        result = evaluate_candidate_outcomes(db_path=db_path)
+        result = evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=db_path + ".none")
         assert_true(result["updated"] == 2 and result["matured"] == 0, "T+10继续回填且不重复统计成熟")
         with Database(db_path=db_path) as db:
             assert_true(all(item["return_10d"] is not None for item in db.get_candidate_outcomes()), "T+10成熟后结束等待")
-        assert_true(evaluate_candidate_outcomes(db_path=db_path)["checked"] == 0, "完整T+10记录不再重复评估")
+        assert_true(evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=db_path + ".none")["checked"] == 0, "完整T+10记录不再重复评估")
         summary = summarize_candidate_outcomes(days=3650, db_path=db_path)
         assert_true(summary.get("missed_opportunity") == 1, "反事实摘要可统计踏空")
         facts = build_daily_facts(
@@ -266,6 +266,32 @@ def test_adjusted_fallback_across_ex_dividend():
         _cleanup(db_path, adj_path)
 
 
+def test_adjusted_preferred_over_stale_k_daily():
+    """k_daily 停更(仅2根后续bar)而复权库完整时，以复权库算出 T+10，不被标 expired。"""
+    db_path, adj_path = _tmp_db_path(), _tmp_db_path()
+    try:
+        raw = pd.DataFrame([{
+            "code": "600519", "date": f"2026-06-{day:02d}", "open": 100 + day, "high": 101 + day,
+            "low": 99 + day, "close": 100 + day, "volume": 1000, "amount": 10000,
+        } for day in range(1, 13)])
+        adjusted_daily.store(raw, pd.DataFrame(), db_path=adj_path, full=True)
+        with Database(db_path=db_path) as db:
+            _observe(db, "obs", "2026-05-01", "600519", 100.0)  # 观察日早于 30 天窗口
+            _observe(db, "obs2", "2026-06-01", "600519", 100.0)
+            db.insert_k_daily([{
+                "code": "600519", "date": f"2026-06-{day:02d}", "open": 50, "high": 50, "low": 50,
+                "close": 50, "volume": 1000, "amount": 10000, "turn": 1, "pctChg": 1,
+            } for day in (2, 3)], source="test")
+        evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=adj_path)
+        with Database(db_path=db_path) as db:
+            rows = {row["observation_key"]: row for row in db.get_candidate_outcomes()}
+        assert_true(rows["obs2"]["eval_state"] is None and rows["obs2"]["return_10d"] is not None, "复权库补足 T+10，不被标 expired")
+        assert_true(abs(rows["obs2"]["return_10d"] - (111 / 100 - 1)) < 1e-6, "收益取自复权库而非停更的 k_daily")
+        assert_true(rows["obs"]["eval_state"] == "expired", "复权库无观察日 bar 时回退 k_daily，仍不足 T+10 且超期则置终态")
+    finally:
+        _cleanup(db_path, adj_path)
+
+
 def test_eval_state_migration_on_existing_scan_table():
     """已部署的逐扫描结构（无 eval_state 列）初始化时只追加列，数据保留。"""
     path = _tmp_db_path()
@@ -292,4 +318,5 @@ if __name__ == "__main__":
     test_stale_rows_do_not_block_fresh_ones()
     test_recent_unmatured_rows_stay_pending()
     test_adjusted_fallback_across_ex_dividend()
+    test_adjusted_preferred_over_stale_k_daily()
     test_eval_state_migration_on_existing_scan_table()
