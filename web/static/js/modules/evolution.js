@@ -87,6 +87,8 @@ export class EvolutionTab {
             const data = await response.json();
             if (!response.ok || !data.success) throw new Error('unavailable');
             this.shadowLoadedAt = Date.now();
+            // 风格池模式不再记录影子变体：整张卡片隐藏，而不是常驻“暂无数据”。
+            if (data.available === false) { document.getElementById('shadow-card')?.setAttribute('hidden', ''); return; }
             this.renderShadow(data);
         } catch (error) {
             console.error('Failed to load shadow leaderboard:', error);

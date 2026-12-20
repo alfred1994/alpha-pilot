@@ -134,8 +134,12 @@ def _build_shadow_leaderboard():
     """影子策略排行榜（只读）：各变体相对 baseline 的净收益对比与晋级候选。
 
     载荷只含变体名与数值指标，不含内部路径或凭证，公共仪表盘可安全展示。
+    风格池模式不再记录影子变体（候选分是因子分，变体无意义），直接视为不可用。
     """
     try:
+        from config import CANDIDATE_SOURCE
+        if CANDIDATE_SOURCE == "style_pools":
+            return {"success": True, "available": False, "leaderboard": [], "promotion_candidates": []}
         from data.database import Database
         from strategy.shadow_eval import evaluate_variants
         from web.read_store import table

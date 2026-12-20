@@ -116,7 +116,7 @@ systemctl --user disable --now alpha-pilot-forward-research.timer
 `python scripts/install_forward_research.py --install`。
 
 替代的 ML 前向证据改为风格池影子记录：`strategy.style_shadow.run_daily` 每日为风格池成员
-记录 pooled ML 分（表 `ml_scores`），`python main.py --style-shadow-report` 输出池内逐日 RankIC。
+记录 pooled ML 分（表 `ml_scores`，已于 2026-12-21 停用，见文末），`python main.py --style-shadow-report` 输出池内逐日 RankIC。
 漏跑某天只少一个样本，不会作废整个实验。达到 5 日成熟信号 ≥20 天且 RankIC ≥0.02 后，
 才考虑把 ML 分用作风格内排序的次要键（仍需人工确认）。
 
@@ -142,7 +142,7 @@ systemctl --user disable --now alpha-pilot-forward-research.timer
 - rel5 的 5 日 IC 逐年下降：2024H1 +0.091，2025H1 +0.088，2026H1/H2 约 +0.01。10 日的 t=2.9 是从 4 个变体 × 3 个持有期里挑出来的，存在多重比较问题，不能当作已验证。
 
 因此 rel5 只以 v2 影子上线（`strategy/style_ml_v2.py`），**不参与排序**。
-- 风格池影子任务每晚为池内成员写入 `ml_scores_v2`，v1 照常写入 `ml_scores`，两者互不影响。
+- 风格池影子任务每晚为池内成员写入 `ml_scores_v2`（v1 已于 2026-12-21 停写，见文末）。
 - 模型每 20 个交易日重训一次，缓存在 `data/ml/style_ml_v2.pkl`；只用 t+6 收盘前已经可见的标签。
 - 前向门槛在看到前向数据之前定死，之后不再调整：10 日口径（与实盘持有期一致），成熟信号 ≥20 天，RankIC ≥0.02，且每 10 天取一个样本计算的不重叠 t ≥2。达到后仍需人工确认。
 
@@ -151,3 +151,11 @@ systemctl --user disable --now alpha-pilot-forward-research.timer
 - 回放没有剔除 ST，也没有剔除历史估值缺失的股票，回放池子与实盘池子平均重合 75%。
 
 回滚：删除 `data/ml/style_ml_v2.pkl` 只会触发重训。要停用 v2，回退本次提交即可；`ml_scores_v2` 表保留也不影响其他功能。
+
+## 2026-12-21 停用 v1 影子与影子变体
+
+v1（`ml_scores`）前向实测 5 日 RankIC +0.002、20 日 −0.241（仅 11% 的日子为正），无排序价值，已停止计算、写入与报告展示。
+历史表 `ml_scores` 与已有数据原样保留，不删除；新建的影子库不再创建该表。`--style-shadow-report` 只保留 v2 与 Laya。
+同一提交中，仪表盘在 `CANDIDATE_SOURCE=style_pools` 时隐藏“影子策略对比”卡片（旧 `shadow_decisions` 变体自 2026-11-05 起不再记录）。
+
+回滚：回退对应提交即可恢复 v1 打分与报告；回退后 `ml_scores` 会在下次影子任务时由建表语句自动重建。
