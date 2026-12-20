@@ -65,6 +65,18 @@ class TradingStyleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 normalize_style_plan({**policy()["style_plan"], "preferred_styles": styles})
 
+    def test_overlong_text_truncated_not_rejected(self):
+        plan = normalize_style_plan({"preferred_styles": ["low_vol_defensive", "oversold_rebound"],
+                                     "focus": "长" * 900, "invalidate_when": "  失效  "})
+        self.assertEqual((len(plan["focus"]), plan["invalidate_when"]), (600, "失效"))
+        for bad in ({"focus": 5}, {"focus": "  "}, {"focus": None}):  # 类型错误仍然拒绝
+            with self.assertRaises(ValueError):
+                normalize_style_plan({**policy()["style_plan"], **bad})
+
+    def test_live_pool_names_valid_and_old_names_still_readable(self):
+        for styles in (["low_vol_defensive"], ["oversold_rebound", "factor_top"], ["trend_following", "swing"]):
+            self.assertEqual(normalize_style_plan({**policy()["style_plan"], "preferred_styles": styles})["preferred_styles"], styles)
+
     def test_critic_plan_persisted_and_consumed_without_relaxing_guards(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "test.db")

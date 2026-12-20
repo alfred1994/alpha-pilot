@@ -6,12 +6,14 @@
 import json
 import hashlib
 import logging
+import math
 import re
 from datetime import datetime
 from typing import Callable, Dict, Optional
 
 from scheduler.market_calendar import next_trading_day
-from strategy.trading_style import STYLE_DESCRIPTIONS, normalize_style_plan
+from strategy.trading_style import (LIVE_STYLE_DESCRIPTIONS, STYLE_DESCRIPTIONS, STYLE_TEXT_LIMIT,
+                                    normalize_style_plan)
 
 logger = logging.getLogger("strategy.directive")
 
@@ -107,6 +109,60 @@ def _number(value, field: str, minimum: float, maximum: float, integer: bool = F
     return number
 
 
+def _finite(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def style_control_bounds() -> Dict:
+    """风格池模式下 AI 可调参数的硬边界，实时取自配置，LLM 无法越过。"""
+    import config
+    exposure_hi = float(config.STYLE_MAX_TOTAL_EXPOSURE)
+    return {"exposure": (min(float(config.STYLE_EXPOSURE_FLOOR), exposure_hi), exposure_hi),
+            "daily_buys": (0, int(config.STYLE_MAX_DAILY_BUYS))}
+
+
+def normalize_style_controls(raw) -> Optional[Dict]:
+    """风格池控制块：越界值钳制到边界，非数值字段丢弃（回退配置），整块无效返回 None。
+
+    只控制开新仓的节奏（总仓位上限、每日新开仓数），不触发卖出；幂等，读取时可重复调用。
+    """
+    if not isinstance(raw, dict):
+        return None
+    bounds = style_control_bounds()
+    controls = {}
+    exposure = _finite(raw.get("max_total_exposure"))
+    if exposure is not None:
+        controls["max_total_exposure"] = round(min(max(exposure, bounds["exposure"][0]), bounds["exposure"][1]), 4)
+    buys = _finite(raw.get("max_daily_buys"))
+    if buys is not None:
+        controls["max_daily_buys"] = int(min(max(round(buys), bounds["daily_buys"][0]), bounds["daily_buys"][1]))
+    if not controls:
+        return None
+    controls["reason"] = str(raw.get("reason") or "").strip()[:200]
+    return controls
+
+
+def effective_style_controls(directive: Optional[Dict]) -> Dict:
+    """盘中实际使用的风格池控制值：当日有效指令里的值（再钳制），缺项或无指令回退配置。"""
+    import config
+    controls = None
+    if directive and directive.get("valid_for_date", True):
+        controls = normalize_style_controls(directive.get("style_controls"))
+    controls = controls or {}
+    return {
+        "max_total_exposure": controls.get("max_total_exposure", float(config.STYLE_MAX_TOTAL_EXPOSURE)),
+        "max_daily_buys": controls.get("max_daily_buys", int(config.STYLE_MAX_DAILY_BUYS)),
+        "source": "ai_directive" if controls else "config",
+        "reason": controls.get("reason", ""),
+    }
+
+
 def normalize_strategy_directive(raw: Dict, review_date: str, effective_date: str,
                                  regime: str, current_params: Dict = None,
                                  relax_evidence: Dict = None) -> Dict:
@@ -158,6 +214,7 @@ def normalize_strategy_directive(raw: Dict, review_date: str, effective_date: st
 
     now = datetime.now().isoformat()
     style_plan = normalize_style_plan(raw.get("style_plan"))
+    style_controls = normalize_style_controls(raw.get("style_controls"))
     version = f"directive-{effective_date.replace('-', '')}-{datetime.now().strftime('%H%M%S%f')}"
     return {
         "version": version,
@@ -171,6 +228,7 @@ def normalize_strategy_directive(raw: Dict, review_date: str, effective_date: st
         "rationale": rationale,
         "hypothesis": str(raw.get("hypothesis") or "观察该策略版本的决策质量与执行结果").strip(),
         **({"style_plan": style_plan} if style_plan else {}),
+        **({"style_controls": style_controls} if style_controls else {}),
         "evaluation": {
             "previous_version": str(evaluation.get("previous_version") or "").strip(),
             "verdict": verdict,
@@ -229,6 +287,30 @@ def _build_prompt(review_date: str, effective_date: str, review_data: Dict,
             f"- {line}" for line in benchmark_lines
         ) + "\n"
 
+    import config
+    style_mode = config.CANDIDATE_SOURCE == "style_pools"
+    if style_mode:
+        style_enum = {k: v for k, v in LIVE_STYLE_DESCRIPTIONS.items() if k in config.STYLE_LIVE_STYLES}
+        example_styles = json.dumps(list(style_enum)[:2], ensure_ascii=False)
+    else:
+        style_enum, example_styles = STYLE_DESCRIPTIONS, '["trend_following", "swing"]'
+    style_controls_rule = style_controls_json = ""
+    if style_mode:
+        bounds = style_control_bounds()
+        market_value, total_assets = review_data.get("market_value"), review_data.get("total_assets")
+        exposure_text = (f"{market_value / total_assets:.1%}" if market_value is not None and total_assets
+                         else "未知")
+        effective = effective_style_controls(current_directive or None)
+        style_controls_rule = f"""13. 当前运行在风格池模式：买入由硬规则按风格名额与 LLM 风险否决完成，params.top_k/min_score/max_weight 盘中不生效，仅作记录。
+    你真正能调的是 style_controls，它只控制明日开新仓的节奏，不会触发卖出；单票仓位、止损、持有期、风格名额不可调：
+    - max_total_exposure：股票总仓位上限，小数，范围 {bounds['exposure'][0]:.2f}-{bounds['exposure'][1]:.2f}，越界会被系统钳制；
+    - max_daily_buys：明日最多新开仓只数，整数，范围 {bounds['daily_buys'][0]}-{bounds['daily_buys'][1]}，越界会被系统钳制；
+    - reason：不超过 200 字，必须引用下列证据。
+    当前持仓仓位占总资产 {exposure_text}，市场环境 {regime}，现行生效值 max_total_exposure={effective['max_total_exposure']:.2f} max_daily_buys={effective['max_daily_buys']}（来源 {effective['source']}）。
+    账户相对沪深300的表现见上文；降低仓位会在上涨市中落后指数，提高仓位会放大回撤，请据证据权衡，不要机械地逢熊就降、逢涨就加。证据不足时保持现行值。
+"""
+        style_controls_json = """,
+  "style_controls": {"max_total_exposure": 0.5, "max_daily_buys": 2, "reason": "引用仓位、环境、相对基准表现说明为何调整或保持"}"""
     return f"""你是 AlphaPilot 的独立复盘与策略评估智能体，与盘中交易员分工。
 请检查交易员的成绩、踏空与错误入场，为下一交易日生成有版本的策略和动态提示计划。
 你的任务是纠错与比较替代方案，不能因为交易员给出了理由就认定其正确，也不改写硬风控。
@@ -262,14 +344,14 @@ def _build_prompt(review_date: str, effective_date: str, review_data: Dict,
    T+0必须有执行链路和证券制度支持；不得以提示词将普通A股改成T+0，不得把短线波动直接称为套利。
 10. style_plan 只调整分析重点、待验证假设和失效条件，不修改系统规则。
     计划仅在生效日期且市场状态匹配时使用；盘中状态切换按当前市场重评。
-    preferred_styles 从以下枚举选择1-4个，不重复：{json.dumps(STYLE_DESCRIPTIONS, ensure_ascii=False)}
-    focus 和 invalidate_when 各不超过600字。缺少有效收益证据时可提出分析假设，但不能宣称已验证提升。
+    preferred_styles 从以下枚举选择1-4个，不重复：{json.dumps(style_enum, ensure_ascii=False)}
+    focus 和 invalidate_when 各不超过{STYLE_TEXT_LIMIT}字（超出会被截断）。缺少有效收益证据时可提出分析假设，但不能宣称已验证提升。
 11. style_plan 中的入场/观察条件只能引用下列盘中可观测字段，且数值必须落在其实际取值范围内；
     不得要求不存在的数据（盘口、分时、主力资金流向），也不得设置字段从未达到过的阈值：
     {json.dumps(OBSERVABLE_FIELDS, ensure_ascii=False)}
 12. 边缘候选（综合分低于 min_score 不超过 {RELAX_BAND:.0f} 分）近期成熟反事实证据：{json.dumps(review_data.get('relax_evidence') or {'allowed': False, 'reason': '未提供'}, ensure_ascii=False)}
     仅当 allowed 为 true 时，inconclusive 下才允许 min_score 最多下调 {RELAX_MAX_STEP:.0f} 分；max_weight 仍不得提高。
-
+{style_controls_rule}
 JSON 格式：
 {{
   "intent": "平衡巡航/谨慎探索/主动进攻/防守观察等简短意图",
@@ -280,7 +362,7 @@ JSON 格式：
   "hypothesis": "明日怎样的结果会支持或否定这次调整",
   "evaluation": {{"previous_version": "当前策略版本", "verdict": "supported/refuted/inconclusive", "evidence": "引用当日漏斗和执行事实"}},
   "params": {{"top_k": 3, "min_score": 58, "max_weight": 0.1}},
-  "style_plan": {{"preferred_styles": ["trend_following", "swing"], "focus": "引用成绩证据，说明优先分析的机会及待验证假设", "invalidate_when": "什么市场变化或后续结果将否定计划"}}
+  "style_plan": {{"preferred_styles": {example_styles}, "focus": "引用成绩证据，说明优先分析的机会及待验证假设", "invalidate_when": "什么市场变化或后续结果将否定计划"}}{style_controls_json}
 }}"""
 
 

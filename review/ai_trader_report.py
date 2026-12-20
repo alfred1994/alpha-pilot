@@ -366,6 +366,9 @@ def _summarise_next_trade_params(adaptive_state: Optional[Dict],
             "effective_date": effective_directive.get("effective_date", ""),
             "intent": effective_directive.get("intent", ""),
         })
+        if effective_directive.get("style_controls"):
+            from strategy.directive import effective_style_controls
+            result["style_controls"] = effective_style_controls(effective_directive)
     return result
 
 
@@ -422,6 +425,7 @@ def format_ai_trader_report(report: Dict) -> str:
     control = report.get("control") or {}
     latest_regime = report.get("latest_regime") or {}
     next_params = report.get("next_trade_params") or {}
+    style_controls = next_params.get("style_controls")
     prompt_hints = report.get("prompt_hints") or []
     memory = report.get("memory") or {}
     control_status = "暂停" if control.get("paused") else "运行"
@@ -491,6 +495,10 @@ def format_ai_trader_report(report: Dict) -> str:
         f"- 参数来源: {next_params.get('source', 'adaptive_fallback')}"
         + (f"，策略版本{next_params.get('directive_version')}" if next_params.get('directive_version') else ""),
         f"- 下一轮参数: Top{current_params.get('top_k', '-')}，最低分{min_score_text}，单票仓位上限{float(current_params.get('max_weight') or 0):.1%}",
+        *([f"- 风格池参数(AI生效): 总仓位上限{style_controls['max_total_exposure']:.0%}，"
+           f"每日新开仓≤{style_controls['max_daily_buys']}只"
+           f"（来源{style_controls['source']}）" + (f"：{style_controls['reason']}" if style_controls.get("reason") else "")]
+          if style_controls else []),
         f"- Prompt进化建议: {len(prompt_hints)}条生效",
         f"- 分层记忆: 共{memory.get('total', 0)}条，短期{memory.get('layers', {}).get('short', 0)}条，中期{memory.get('layers', {}).get('medium', 0)}条，长期{memory.get('layers', {}).get('long', 0)}条",
     ])

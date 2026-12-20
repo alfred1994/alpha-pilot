@@ -262,6 +262,19 @@ def _query_all_stock_rows(day: str) -> dict:
         bs.logout()
 
 
+def _query_stock_industry_rows() -> dict:
+    """在当前进程内执行Baostock证监会行业分类查询（一次返回全市场）。"""
+    lg = bs.login()
+    try:
+        rs = bs.query_stock_industry()
+        data = []
+        while rs.error_code == "0" and rs.next():
+            data.append(rs.get_row_data())
+        return {"fields": rs.fields, "data": data, "error_code": rs.error_code, "error_msg": rs.error_msg}
+    finally:
+        bs.logout()
+
+
 def _query_trade_dates_rows(start_date: str, end_date: str) -> dict:
     """在当前进程内执行Baostock交易日历查询。"""
     lg = bs.login()
@@ -287,6 +300,8 @@ def _baostock_worker(kind: str, args: tuple, result_queue):
             result = _query_stock_basic_rows()
         elif kind == "all_stock":
             result = _query_all_stock_rows(*args)
+        elif kind == "stock_industry":
+            result = _query_stock_industry_rows()
         elif kind == "trade_dates":
             result = _query_trade_dates_rows(*args)
         else:
@@ -337,6 +352,11 @@ def query_baostock_history_rows(bs_code: str, fields: str, start_date: str = "",
 def query_baostock_stock_basic(timeout: int = BAOSTOCK_TIMEOUT) -> Optional[dict]:
     """对外提供带超时保护的Baostock股票列表原始查询。"""
     return _run_baostock("stock_basic", timeout=timeout)
+
+
+def query_baostock_stock_industry(timeout: int = BAOSTOCK_TIMEOUT) -> Optional[dict]:
+    """对外提供带超时保护的Baostock证监会行业分类查询。"""
+    return _run_baostock("stock_industry", timeout=timeout)
 
 
 def query_baostock_all_stock(day: str, timeout: int = BAOSTOCK_TIMEOUT) -> Optional[dict]:

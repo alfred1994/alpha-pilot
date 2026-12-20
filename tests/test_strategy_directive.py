@@ -34,6 +34,63 @@ def directive_response(params=None):
     }, ensure_ascii=False)
 
 
+def style_controls_checks():
+    import config
+    from unittest.mock import patch
+    from strategy.directive import (
+        _build_prompt, effective_style_controls, normalize_strategy_directive, normalize_style_controls,
+    )
+    raw = json.loads(directive_response())
+    with patch.object(config, "STYLE_MAX_TOTAL_EXPOSURE", 0.60), patch.object(config, "STYLE_EXPOSURE_FLOOR", 0.20), \
+            patch.object(config, "STYLE_MAX_DAILY_BUYS", 3):
+        controls = lambda **kw: normalize_style_controls(kw)  # noqa: E731
+        assert_true(controls(max_total_exposure=0.9, max_daily_buys=9)["max_total_exposure"] == 0.60, "仓位上限不能超过配置硬上限")
+        assert_true(controls(max_total_exposure=0.9, max_daily_buys=9)["max_daily_buys"] == 3, "每日新开仓不能超过配置上限")
+        assert_true(controls(max_total_exposure=0.01, max_daily_buys=-2)["max_total_exposure"] == 0.20, "仓位低于下限时抬到下限")
+        assert_true(controls(max_total_exposure=0.01, max_daily_buys=-2)["max_daily_buys"] == 0, "每日新开仓可降到0")
+        assert_true(controls(max_total_exposure=0.4, max_daily_buys=2.4, reason="x" * 500) == {
+            "max_total_exposure": 0.4, "max_daily_buys": 2, "reason": "x" * 200}, "范围内取值保留，原因截断到200字")
+        assert_true(controls(max_total_exposure="abc", max_daily_buys=True) is None, "非数值字段丢弃")
+        assert_true(controls(max_total_exposure="abc", max_daily_buys=1) == {"max_daily_buys": 1, "reason": ""},
+                    "单个字段无效只丢该字段")
+        assert_true(normalize_style_controls("0.5") is None and normalize_style_controls(None) is None, "非对象块无效")
+
+        directive = normalize_strategy_directive(
+            {**raw, "style_controls": {"max_total_exposure": 0.35, "max_daily_buys": 1, "reason": "震荡市降速"}},
+            "2026-12-18", "2026-12-21", "sideways")
+        assert_true(directive["style_controls"]["max_total_exposure"] == 0.35, "指令保留 style_controls")
+        assert_true("style_controls" not in normalize_strategy_directive(raw, "2026-12-18", "2026-12-21", "sideways"),
+                    "旧指令没有 style_controls 仍可读取")
+        live = {**directive, "valid_for_date": True}
+        got = effective_style_controls(live)
+        assert_true((got["max_total_exposure"], got["max_daily_buys"], got["source"]) == (0.35, 1, "ai_directive"),
+                    "当日有效指令的值生效")
+        for missing in (None, {}, {"valid_for_date": True}, {**live, "valid_for_date": False},
+                        {"valid_for_date": True, "style_controls": "bad"}):
+            got = effective_style_controls(missing)
+            assert_true((got["max_total_exposure"], got["max_daily_buys"], got["source"]) == (0.60, 3, "config"),
+                        "指令缺失/过期/无效时回退配置值")
+        stored = {**live, "style_controls": {"max_total_exposure": 0.9, "max_daily_buys": 9}}
+        assert_true(effective_style_controls(stored)["max_total_exposure"] == 0.60, "读取时再次钳制，配置收紧后立即生效")
+        with patch.object(config, "STYLE_MAX_TOTAL_EXPOSURE", 0.10):  # 配置上限低于默认下限
+            assert_true(controls(max_total_exposure=0.5)["max_total_exposure"] == 0.10, "配置上限低于下限时以上限为准")
+
+        with patch.object(config, "CANDIDATE_SOURCE", "style_pools"):
+            prompt = _build_prompt("2026-12-18", "2026-12-21", {"total_assets": 100000, "market_value": 50000},
+                                   "", "sideways", {}, current_directive=live)
+        for text in ("style_controls", "0.20-0.60", "0-3", "50.0%", "low_vol_defensive", "不会触发卖出"):
+            assert_true(text in prompt, f"风格池模式提示词包含 {text}")
+        assert_true("trend_following" not in prompt, "风格池模式提示词不再列出旧风格名")
+        with patch.object(config, "CANDIDATE_SOURCE", "legacy"):
+            legacy = _build_prompt("2026-12-18", "2026-12-21", {}, "", "sideways", {})
+        assert_true("style_controls" not in legacy and "trend_following" in legacy, "旧模式提示词保持不变")
+
+    from review.ai_trader_report import _summarise_next_trade_params
+    summary = _summarise_next_trade_params({}, {"regime": "sideways"}, live)
+    assert_true(summary["style_controls"]["max_daily_buys"] == 1, "AI 日报的下一轮参数带风格池控制值")
+    print("风格池 style_controls 测试通过")
+
+
 def main():
     db_file = tempfile.NamedTemporaryFile(suffix="_directive.db", delete=False)
     db_path = db_file.name
@@ -108,3 +165,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    style_controls_checks()
