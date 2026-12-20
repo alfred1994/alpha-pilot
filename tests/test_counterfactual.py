@@ -313,6 +313,31 @@ def test_eval_state_migration_on_existing_scan_table():
         _cleanup(path)
 
 
+def test_eval_state_added_to_deployed_v2_database():
+    """生产库 user_version 已是 2：升级后必须补上 eval_state 列，回填正常工作，数据保留。"""
+    path = _tmp_db_path()
+    try:
+        with Database(db_path=path) as db:
+            _observe(db, "deployed", "2026-06-01", "600519", 10.0)
+            db.insert_k_daily([{
+                "code": "600519", "date": f"2026-06-{day:02d}", "open": 10, "high": 10, "low": 10,
+                "close": 11, "volume": 1000, "amount": 10000, "turn": 1, "pctChg": 1,
+            } for day in range(2, 4)], source="test")
+            db.conn.execute("ALTER TABLE candidate_outcomes DROP COLUMN eval_state")
+            db.conn.execute("PRAGMA user_version=2")
+        with closing(sqlite3.connect(path)) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(candidate_outcomes)")}
+            assert_true("eval_state" not in cols, "构造出 user_version=2 且无 eval_state 的旧库")
+        with Database(db_path=path) as db:
+            cols = {row["name"] for row in db.conn.execute("PRAGMA table_info(candidate_outcomes)")}
+            assert_true("eval_state" in cols, "打开已部署的 v2 库后补上 eval_state 列")
+            assert_true(db.conn.execute("PRAGMA user_version").fetchone()[0] == Database.SCHEMA_VERSION, "schema 版本已升级")
+        result = evaluate_candidate_outcomes(db_path=path, adjusted_db_path=path + ".none")
+        assert_true(result["checked"] == 1 and result["updated"] == 1, "升级后的旧库回填正常")
+    finally:
+        _cleanup(path)
+
+
 if __name__ == "__main__":
     main()
     test_stale_rows_do_not_block_fresh_ones()
@@ -320,3 +345,4 @@ if __name__ == "__main__":
     test_adjusted_fallback_across_ex_dividend()
     test_adjusted_preferred_over_stale_k_daily()
     test_eval_state_migration_on_existing_scan_table()
+    test_eval_state_added_to_deployed_v2_database()
