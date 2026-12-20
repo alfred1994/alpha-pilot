@@ -4,10 +4,14 @@ import os
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pandas as pd
+
+from data import adjusted_daily
 from data.database import Database
 from strategy.counterfactual import (
     evaluate_candidate_outcomes,
@@ -147,6 +151,7 @@ def main():
             migrated = db.get_candidate_outcomes()
             columns = {row["name"] for row in db.conn.execute("PRAGMA table_info(candidate_outcomes)")}
             assert_true("observation_key" in columns and "net_return_5d" in columns and "denial_layer" in columns, "旧反事实表自动迁移到逐扫描结构")
+            assert_true("eval_state" in columns, "旧反事实表迁移后含终态列")
             assert_true(len(migrated) == 1 and migrated[0]["id"] == 1 and migrated[0]["observation_key"].startswith("legacy-"), "迁移保留旧反事实记录及主键")
         with Database(db_path=legacy_path) as db:
             assert_true(len(db.get_candidate_outcomes()) == 1, "重复初始化迁移保持幂等且不丢数据")
@@ -156,5 +161,135 @@ def main():
                 os.unlink(path)
 
 
+def _tmp_db_path():
+    handle = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    handle.close()
+    os.unlink(handle.name)
+    return handle.name
+
+
+def _cleanup(*paths):
+    for path in paths:
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(path + suffix):
+                os.unlink(path + suffix)
+
+
+def _observe(db, key, date, code, entry_price, action="HOLD"):
+    db.insert_candidate_outcome({
+        "observation_key": key, "scan_id": key, "observation_date": date,
+        "code": code, "action": action, "entry_price": entry_price,
+    })
+
+
+def test_stale_rows_do_not_block_fresh_ones():
+    """超过 limit 的永不成熟旧样本不能占住队首；它们应置终态且不被删除。"""
+    db_path = _tmp_db_path()
+    try:
+        with Database(db_path=db_path) as db:
+            for index in range(25):
+                _observe(db, f"stale-{index}", "2026-01-05", f"7000{index:02d}", 10.0)
+            for index in range(3):
+                _observe(db, f"bad-{index}", "2026-06-01", "600000", 0.0)
+            _observe(db, "fresh", "2026-06-01", "600519", 10.0)
+            db.insert_k_daily([{
+                "code": "600519", "date": f"2026-06-{day:02d}", "open": 10.0 + day * 0.1,
+                "high": 10.2 + day * 0.1, "low": 9.9 + day * 0.1, "close": 10.0 + day * 0.1,
+                "volume": 1000, "amount": 10000, "turn": 1, "pctChg": 1,
+            } for day in range(2, 14)], source="test")
+        result = evaluate_candidate_outcomes(limit=10, db_path=db_path, adjusted_db_path=db_path + ".none")
+        assert_true(result["checked"] == 29 and result["closed"] == 28, "队列分页处理完，不被 limit 截断")
+        with Database(db_path=db_path) as db:
+            rows = {row["observation_key"]: row for row in db.get_candidate_outcomes(limit=100)}
+            assert_true(len(rows) == 29, "终态不删除任何数据")
+            assert_true(rows["fresh"]["return_10d"] is not None and rows["fresh"]["eval_state"] is None, "新样本被回填且仍为正常状态")
+            assert_true(all(rows[f"stale-{i}"]["eval_state"] == "no_data" for i in range(25)), "超期无行情样本置 no_data 终态")
+            assert_true(all(rows[f"bad-{i}"]["eval_state"] == "invalid_entry" for i in range(3)), "无效入场价立即置终态")
+            assert_true(db.get_candidate_outcomes(pending_only=True) == [], "终态样本不再入待回填队列")
+        assert_true(evaluate_candidate_outcomes(limit=10, db_path=db_path, adjusted_db_path=db_path + ".none")["checked"] == 0, "再次运行无待评估项")
+        assert_true(summarize_candidate_outcomes(days=3650, db_path=db_path) == {"missed_opportunity": 1}, "终态样本不污染标签摘要")
+    finally:
+        _cleanup(db_path)
+
+
+def test_recent_unmatured_rows_stay_pending():
+    """未超期且尚无行情的新样本必须继续等待，不能被提前置终态。"""
+    db_path = _tmp_db_path()
+    try:
+        with Database(db_path=db_path) as db:
+            _observe(db, "young", "2026-06-10", "600001", 10.0)
+            db.insert_k_daily([{
+                "code": "600519", "date": "2026-06-12", "open": 10, "high": 10, "low": 10, "close": 10,
+                "volume": 1000, "amount": 10000, "turn": 1, "pctChg": 1,
+            }], source="test")
+        result = evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=db_path + ".none")
+        assert_true(result["closed"] == 0, "未超期样本不置终态")
+        with Database(db_path=db_path) as db:
+            assert_true(len(db.get_candidate_outcomes(pending_only=True)) == 1, "未超期样本仍在待回填队列")
+    finally:
+        _cleanup(db_path)
+
+
+def test_adjusted_fallback_across_ex_dividend():
+    """k_daily 无后续行情时回退复权库；入场价按观察日因子换算，跨除权日不失真。"""
+    db_path, adj_path = _tmp_db_path(), _tmp_db_path()
+    try:
+        closes = [100, 101, 92, 93, 94, 95, 96]  # 06-03 每股派息 10，除权参考价 91
+        raw = pd.DataFrame([{
+            "code": "600519", "date": f"2026-06-{day:02d}", "open": close, "high": close + 1,
+            "low": close - 1, "close": close, "volume": 1000, "amount": 10000,
+        } for day, close in enumerate(closes, start=1)])
+        events = pd.DataFrame([{"code": "600519", "ex_date": "2026-06-03", "dividend": 10.0,
+                                "bonus": 0.0, "allot_ratio": 0.0, "allot_price": 0.0}])
+        adjusted_daily.store(raw, events, db_path=adj_path, full=True)
+        with Database(db_path=db_path) as db:
+            _observe(db, "obs", "2026-06-01", "600519", 99.0)  # 观察日盘中价，收盘 100
+        result = evaluate_candidate_outcomes(db_path=db_path, adjusted_db_path=adj_path)
+        assert_true(result["updated"] == 1 and result["closed"] == 0, "复权库回退回填且不终态")
+        with Database(db_path=db_path) as db:
+            row = db.get_candidate_outcomes()[0]
+        # 后复权价: 06-01..02 = 100, 101；除权后各日 = 收盘 * 101/91（因子=101/91，按比例链接）。
+        adj = {1: 101, 3: 93 * 101 / 91, 5: 95 * 101 / 91}
+        for horizon, value in adj.items():
+            expected = round(value / 99.0 - 1, 6)
+            assert_true(abs(row[f"return_{horizon}d"] - expected) < 1e-6, f"T+{horizon} 为链式复权收益")
+        naive_3d = 93 / 99 - 1
+        assert_true(row["return_3d"] > naive_3d + 0.05, "未把除权价差当作亏损")
+        assert_true(row["return_10d"] is None, "不足十日不写 T+10")
+        # T+1..T+5 = 06-02..06-06；06-02 在除权前(因子1)，其后各日因子 101/91。
+        window_highs = [102] + [(c + 1) * 101 / 91 for c in closes[2:6]]
+        window_lows = [100] + [(c - 1) * 101 / 91 for c in closes[2:6]]
+        assert_true(abs(row["mfe_5d"] - round(max(window_highs) / 99.0 - 1, 6)) < 1e-6, "MFE 与收益同复权口径")
+        assert_true(abs(row["mae_5d"] - round(min(window_lows) / 99.0 - 1, 6)) < 1e-6, "MAE 与收益同复权口径")
+        assert_true(row["outcome_label"] == "missed_opportunity", "回退口径同样产生标签")
+    finally:
+        _cleanup(db_path, adj_path)
+
+
+def test_eval_state_migration_on_existing_scan_table():
+    """已部署的逐扫描结构（无 eval_state 列）初始化时只追加列，数据保留。"""
+    path = _tmp_db_path()
+    try:
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("""
+                CREATE TABLE candidate_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, observation_key TEXT NOT NULL UNIQUE,
+                    observation_date TEXT NOT NULL, observed_at TEXT NOT NULL, code TEXT NOT NULL,
+                    entry_price REAL, return_10d REAL, outcome_label TEXT)
+            """)
+            conn.execute("INSERT INTO candidate_outcomes (observation_key, observation_date, observed_at, code, entry_price)"
+                         " VALUES ('k', '2026-06-01', 'x', '600519', 10)")
+            conn.commit()
+        with Database(db_path=path) as db:
+            rows = db.get_candidate_outcomes(pending_only=True)
+            assert_true(len(rows) == 1 and rows[0]["eval_state"] is None, "旧结构追加终态列后数据仍待回填")
+    finally:
+        _cleanup(path)
+
+
 if __name__ == "__main__":
     main()
+    test_stale_rows_do_not_block_fresh_ones()
+    test_recent_unmatured_rows_stay_pending()
+    test_adjusted_fallback_across_ex_dividend()
+    test_eval_state_migration_on_existing_scan_table()

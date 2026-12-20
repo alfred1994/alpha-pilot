@@ -15,6 +15,7 @@ from config import PAPER_SLIPPAGE_RATE
 logger = logging.getLogger("strategy.counterfactual")
 
 HORIZONS = (1, 3, 5, 10)
+EXPIRE_DAYS = 30
 COUNTERFACTUAL_SLIPPAGE_RATE = float(
     os.environ.get("COUNTERFACTUAL_SLIPPAGE_RATE", str(PAPER_SLIPPAGE_RATE))
 )
@@ -142,71 +143,137 @@ def _label(action: str, net_return_5d: float) -> str:
     return "observed_sell"
 
 
-def evaluate_candidate_outcomes(limit: int = 1000, db_path: str = None) -> Dict[str, int]:
-    """盘后用已落库日线回填候选后续表现，不触发任何外部请求。"""
-    result = {"checked": 0, "updated": 0, "matured": 0}
+def _open_adjusted(db_path: str = None):
+    """只读打开全市场复权日线库；库不存在或不可读时返回 None（仅主库 k_daily 回填）。"""
+    try:
+        from data.adjusted_daily import connect
+        return connect(db_path, readonly=True)
+    except Exception:
+        return None
+
+
+def _adjusted_future(conn, code: str, observation_date: str, entry_price: float):
+    """用复权库取观察日之后的行情，返回 (统一口径入场价, 后续K线)。
+
+    bars 的 OHLC 为不复权价、factor 为后复权因子：入场价是观察日盘中的不复权价，
+    故以观察日 factor 把它换算到同一复权锚点(entry*factor_obs)，后续 close/high/low
+    乘各自 factor，这样跨除权日的收益等于链式复权收益，MFE/MAE 同口径。
+    """
+    rows = conn.execute(
+        "SELECT date, high, low, close, factor, flag FROM bars "
+        "WHERE code=? AND date>=? ORDER BY date LIMIT ?",
+        (code, observation_date, max(HORIZONS) + 1),
+    ).fetchall()
+    if not rows or rows[0][0] != observation_date or not (rows[0][4] or 0) > 0:
+        return entry_price, []
+    future = []
+    for date, high, low, close, factor, flag in rows[1:]:
+        # flag=1 为数据异常日（收益已被置 0），其后的复权链不可信，截断。
+        if flag or not (factor or 0) > 0:
+            break
+        future.append({"date": date, "high": (high or 0) * factor,
+                       "low": (low or 0) * factor, "close": (close or 0) * factor})
+    return entry_price * rows[0][4], future
+
+
+def evaluate_candidate_outcomes(limit: int = 1000, db_path: str = None,
+                                adjusted_db_path: str = None) -> Dict[str, int]:
+    """盘后用已落库日线回填候选后续表现，不触发任何外部请求。
+
+    limit 为分页大小：待回填队列按主键分页处理完，防止永远不成熟的旧样本
+    占满队首；不可能成熟的样本置 eval_state 终态后不再入队（不删除数据）。
+    """
+    result = {"checked": 0, "updated": 0, "matured": 0, "closed": 0}
+    adjusted = _open_adjusted(adjusted_db_path)
     try:
         from data.database import Database
         with Database(db_path=db_path) as db:
-            observations = db.get_candidate_outcomes(pending_only=True, limit=limit)
-            for observation in observations:
-                result["checked"] += 1
-                entry_price = float(observation.get("entry_price") or 0)
-                if entry_price <= 0:
-                    continue
-                rows = db.get_k_daily(
-                    observation["code"],
-                    observation["observation_date"],
-                    "2999-12-31",
-                )
-                future = [row for row in rows if str(row.get("date") or "") > observation["observation_date"]]
-                if not future:
-                    continue
-
-                updates = {}
-                total_cost = float(observation.get("fee_rate") or 0) + 2 * float(
-                    observation.get("slippage_rate") or 0
-                )
-                for horizon in HORIZONS:
-                    if len(future) >= horizon:
-                        gross_return = _return(entry_price, future[horizon - 1])
-                        if gross_return is not None:
-                            gross_key = f"return_{horizon}d"
-                            net_key = f"net_return_{horizon}d"
-                            net_return = round(gross_return - total_cost, 6)
-                            if observation.get(gross_key) != gross_return:
-                                updates[gross_key] = gross_return
-                            if observation.get(net_key) != net_return:
-                                updates[net_key] = net_return
-
-                # MFE/MAE 的窗口必须完整成熟；不足五个交易日不能把临时极值
-                # 冒充 T+5 统计量。
-                window = future[:5] if len(future) >= 5 else []
-                if window:
-                    highs = [float(row.get("high") or 0) for row in window if float(row.get("high") or 0) > 0]
-                    lows = [float(row.get("low") or 0) for row in window if float(row.get("low") or 0) > 0]
-                    if highs:
-                        mfe = round(max(highs) / entry_price - 1, 6)
-                        if observation.get("mfe_5d") != mfe:
-                            updates["mfe_5d"] = mfe
-                    if lows:
-                        mae = round(min(lows) / entry_price - 1, 6)
-                        if observation.get("mae_5d") != mae:
-                            updates["mae_5d"] = mae
-
-                net_return_5d = updates.get("net_return_5d", observation.get("net_return_5d"))
-                if net_return_5d is not None and not observation.get("outcome_label"):
-                    updates["outcome_label"] = _label(
-                        str(observation.get("action") or "HOLD"), net_return_5d
-                    )
-                    result["matured"] += 1
-                if updates:
-                    updates["evaluated_at"] = datetime.now().isoformat()
-                    db.update_candidate_outcome(int(observation["id"]), updates)
-                    result["updated"] += 1
+            # 以已落库行情的最新日期（而非墙上时钟）衡量样本年龄，数据中断不会误判终态。
+            as_of = db.conn.execute("SELECT MAX(date) FROM k_daily").fetchone()[0]
+            after_id = 0
+            while True:
+                observations = db.get_candidate_outcomes(
+                    pending_only=True, limit=limit, after_id=after_id)
+                if not observations:
+                    break
+                after_id = int(observations[-1]["id"])
+                for observation in observations:
+                    _evaluate_one(db, adjusted, observation, result, as_of)
     except Exception as exc:
         logger.warning("候选反事实结果回填失败(非致命): %s", exc)
+    finally:
+        if adjusted is not None:
+            adjusted.close()
     return result
+
+
+def _evaluate_one(db, adjusted, observation: Dict, result: Dict[str, int], as_of: str) -> None:
+    result["checked"] += 1
+    entry_price = float(observation.get("entry_price") or 0)
+    updates = {}
+    future = []
+    if entry_price > 0:
+        rows = db.get_k_daily(observation["code"], observation["observation_date"], "2999-12-31")
+        future = [row for row in rows if str(row.get("date") or "") > observation["observation_date"]]
+        if not future and adjusted is not None:
+            entry_price, future = _adjusted_future(
+                adjusted, observation["code"], observation["observation_date"], entry_price)
+
+    if future:
+        total_cost = float(observation.get("fee_rate") or 0) + 2 * float(
+            observation.get("slippage_rate") or 0
+        )
+        for horizon in HORIZONS:
+            if len(future) >= horizon:
+                gross_return = _return(entry_price, future[horizon - 1])
+                if gross_return is not None:
+                    gross_key = f"return_{horizon}d"
+                    net_key = f"net_return_{horizon}d"
+                    net_return = round(gross_return - total_cost, 6)
+                    if observation.get(gross_key) != gross_return:
+                        updates[gross_key] = gross_return
+                    if observation.get(net_key) != net_return:
+                        updates[net_key] = net_return
+
+        # MFE/MAE 的窗口必须完整成熟；不足五个交易日不能把临时极值
+        # 冒充 T+5 统计量。
+        window = future[:5] if len(future) >= 5 else []
+        if window:
+            highs = [float(row.get("high") or 0) for row in window if float(row.get("high") or 0) > 0]
+            lows = [float(row.get("low") or 0) for row in window if float(row.get("low") or 0) > 0]
+            if highs:
+                mfe = round(max(highs) / entry_price - 1, 6)
+                if observation.get("mfe_5d") != mfe:
+                    updates["mfe_5d"] = mfe
+            if lows:
+                mae = round(min(lows) / entry_price - 1, 6)
+                if observation.get("mae_5d") != mae:
+                    updates["mae_5d"] = mae
+
+        net_return_5d = updates.get("net_return_5d", observation.get("net_return_5d"))
+        if net_return_5d is not None and not observation.get("outcome_label"):
+            updates["outcome_label"] = _label(
+                str(observation.get("action") or "HOLD"), net_return_5d
+            )
+            result["matured"] += 1
+
+    # 终态：入场价无效永不可算；其余按日历日（30天≈20个交易日，远超T+10所需约14天）
+    # 兜底，超期仍无完整T+10即停止入队，已回填的收益和标签保持原样。as_of 为空(无行情)不判超期。
+    try:
+        age = (datetime.strptime(str(as_of), "%Y-%m-%d")
+               - datetime.strptime(str(observation["observation_date"]), "%Y-%m-%d")).days
+    except ValueError:
+        age = 0
+    if entry_price <= 0:
+        updates["eval_state"] = "invalid_entry"
+    elif age > EXPIRE_DAYS and updates.get("return_10d", observation.get("return_10d")) is None:
+        updates["eval_state"] = "expired" if future else "no_data"
+    if "eval_state" in updates:
+        result["closed"] += 1
+    if updates:
+        updates["evaluated_at"] = datetime.now().isoformat()
+        db.update_candidate_outcome(int(observation["id"]), updates)
+        result["updated"] += 1
 
 
 def summarize_candidate_outcomes(days: int = 30, db_path: str = None) -> Dict[str, int]:
