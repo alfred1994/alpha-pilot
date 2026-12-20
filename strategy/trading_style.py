@@ -22,6 +22,14 @@ STYLE_DESCRIPTIONS = {
     "intraday_t0": "日内机会：仅执行链路明确允许T+0的品种，核对双边费用、价差与流动性",
     "defensive": "防守：减少弱势暴露，仍评估独立强势、事件及反弹机会",
 }
+# 风格池模式（CANDIDATE_SOURCE=style_pools）下实盘使用的风格池；复盘提示词只让 LLM 从这里选。
+LIVE_STYLE_DESCRIPTIONS = {
+    "oversold_rebound": STYLE_DESCRIPTIONS["oversold_rebound"],
+    "low_vol_defensive": "低波防守：低波动、无暴涨、估值合理的防守型持仓",
+    "factor_top": "因子分前列：滚动 IC 加权横截面因子分靠前的股票",
+}
+VALID_STYLES = {**STYLE_DESCRIPTIONS, **LIVE_STYLE_DESCRIPTIONS}  # 旧指令里的旧风格名仍可读取
+STYLE_TEXT_LIMIT = 600
 REGIME_STYLES = {
     "bull": ("trend_following", "event_driven", "swing"),
     "bear": ("defensive", "event_driven", "oversold_rebound"),
@@ -31,22 +39,23 @@ REGIME_STYLES = {
 
 
 def normalize_style_plan(raw):
-    """兼容没有风格字段的旧指令；新计划字段非法时拒绝整份指令。"""
+    """兼容没有风格字段的旧指令；新计划的类型/枚举非法时拒绝整份指令；过长文本截断。"""
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise ValueError("style_plan 必须是对象")
     preferred = raw.get("preferred_styles")
     if (not isinstance(preferred, list) or not 1 <= len(preferred) <= 4
-            or any(not isinstance(s, str) or s not in STYLE_DESCRIPTIONS for s in preferred)
+            or any(not isinstance(s, str) or s not in VALID_STYLES for s in preferred)
             or len(set(preferred)) != len(preferred)):
         raise ValueError("preferred_styles 必须是1-4个不重复的有效风格")
     result = {"preferred_styles": preferred}
     for key in ("focus", "invalidate_when"):
         value = raw.get(key)
-        if not isinstance(value, str) or not value.strip() or len(value) > 600:
-            raise ValueError(f"style_plan.{key} 必须是1-600字的文本")
-        result[key] = value.strip()
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"style_plan.{key} 必须是非空文本")
+        # 自由文本过长只截断，不能因为 LLM 多写几个字让整份指令作废
+        result[key] = value.strip()[:STYLE_TEXT_LIMIT]
     return result
 
 

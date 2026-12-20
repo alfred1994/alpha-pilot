@@ -271,3 +271,52 @@ MAX_POSITIONS=12
 - 上线后首个出现止损的交易日，检查 `candidate_outcomes.hold_reason` 有 `HOLD_STOP_COOLDOWN` 前缀，且同日同代码没有 BUY。
 
 **回滚。** 在 `~/.hermes/.env` 中设置 `STYLE_STOP_COOLDOWN_DAYS=0`，然后执行 `systemctl --user restart alpha-pilot-auto.service`。
+
+## 10. 行业集中度上限与 AI 日终指令控制实盘参数（2026-12-21）
+
+**问题。** 12-18 低波防守池 15 只中 11 只银行、超跌反弹池 15 只中 8 只银行，两池占 12 个名额中的 11 个，11 只持仓中 4 只是银行，组合实际是一笔银行押注。同时，AI 日终指令在风格池模式下只有 `valid_for_date` 起作用：`top_k/min_score/max_weight` 被忽略，`style_plan` 还在用旧风格名，且 `focus` 超过 600 字会让整份指令失败（12 月有 6 天因此报警）。
+
+### 10.1 单行业上限
+
+- `STYLE_MAX_PER_INDUSTRY`（默认 3，`0` 关闭）：当前持仓加本轮已入选的同行业只数达到上限时，该候选记为 `HOLD_INDUSTRY_CAP(行业已N/上限K)`，名额由同风格下一名顶上（逻辑在 `select_style_candidates` 内，保持名额轮转语义）。
+- 行业来源：证监会行业分类（Baostock `query_stock_industry`，一次请求全市场，例如银行为 `J66货币金融服务`），缓存在 `data/industry_map.json`（已被 `.gitignore` 忽略）。盘中只读缓存、不联网；盘后 `python main.py --style-shadow` 末尾调用 `refresh_industry_map()`，缓存 7 天内不重拉，拉取失败保留旧缓存。
+- 行业未知（缓存缺失或该代码无分类）的股票不受限，并在日志中记录 `行业上限…行业未知N只`。**缓存缺失时该上限等于未开启**，部署后需先手工生成一次缓存（见下）。
+- 粒度为证监会二级行业，制造业被拆成多个二级类（如 `C39`、`C35`），不会整体被一个上限卡死。
+
+### 10.2 AI 指令控制风格池参数
+
+指令新增可选块 `style_controls`（仅 `CANDIDATE_SOURCE=style_pools` 时写入提示词）：
+
+```json
+"style_controls": {"max_total_exposure": 0.5, "max_daily_buys": 2, "reason": "<=200字，引用仓位/环境/相对基准证据"}
+```
+
+| 字段 | 硬边界（取自配置，LLM 无法越过） | 越界处理 |
+|---|---|---|
+| `max_total_exposure` | `[min(STYLE_EXPOSURE_FLOOR, STYLE_MAX_TOTAL_EXPOSURE), STYLE_MAX_TOTAL_EXPOSURE]`，默认 `[0.20, 0.60]` | 钳制 |
+| `max_daily_buys` | `[0, STYLE_MAX_DAILY_BUYS]`，默认 `[0, 3]` | 取整后钳制 |
+
+- 新配置 `STYLE_EXPOSURE_FLOOR`（默认 0.20）。单票仓位、止损、持有期、风格名额不受 AI 影响（名额与持有期仍由 allocator 管理）。
+- 盘中买入路径使用当日有效指令中的值（读取时再按当前配置钳制）；无指令、指令过期、块缺失或字段非数值时回退配置值（原行为）。过期指令仍然禁止开仓。
+- 降低仓位上限只会减少新买入，不产生卖出：已持仓位超过新上限时本轮记 `HOLD_EXPOSURE_CAP(…)`，等持仓自然到期后回落。
+- 提示词提供现持仓仓位占比、市场环境、账户相对沪深300的表现与现行生效值，要求给出不超过 200 字的理由，并提醒低仓位在上涨市会落后指数。影子风格池业绩没有现成的复盘数据，未加入提示词。
+- 记录：指令（含 `style_controls` 与 `reason`）随 `strategy_directives` 持久化；日终步骤“AI明日策略指令”的 detail 显示风格池参数；AI 交易员日报在“下一轮参数”之后增加 `风格池参数(AI生效): …` 行；盘中扫描日志的风格池行显示总仓位/上限、今日已开/上限、`参数来源`（`ai_directive` 或 `config`）。
+- `style_plan`：风格池模式的提示词只列出 `oversold_rebound/low_vol_defensive/factor_top`；旧风格名仍可通过校验（读取旧指令不会失败）。`focus`/`invalidate_when` 超过 600 字改为截断，不再使整份指令失败；类型错误或空文本仍被拒绝。`style_plan` 目前只供复盘展示与旧路径交易员提示词使用，不影响风格池买入。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `STYLE_MAX_PER_INDUSTRY` | 3 | 同一行业最多持有/入选只数，`0` 关闭 |
+| `STYLE_EXPOSURE_FLOOR` | 0.20 | AI 可设置的总仓位下限 |
+
+### 10.3 部署与验证
+
+1. 合并后在服务器生成行业缓存（一次性）：`python -c "from data.industry_map import refresh_industry_map; print(refresh_industry_map(force=True))"`，应输出约 5000 的条数；`data/industry_map.json` 存在。之后每次盘后 `--style-shadow` 自动按 7 天刷新。
+2. `systemctl --user restart alpha-pilot-auto.service`。
+3. 盘中日志出现 `[快链路-风格池] 行业上限3: 缓存N只…`，N 约 5000；候选里银行超过 3 只时 `candidate_outcomes.hold_reason` 出现 `HOLD_INDUSTRY_CAP(`。
+4. 下一次日终复盘后：日报的“下一轮参数”之后有 `风格池参数(AI生效)`；次日扫描日志 `参数来源ai_directive`。
+
+### 10.4 回滚
+
+- 关闭行业上限：`STYLE_MAX_PER_INDUSTRY=0`。
+- 让 AI 不再改变总仓位：设 `STYLE_EXPOSURE_FLOOR` 等于 `STYLE_MAX_TOTAL_EXPOSURE`（每日新开仓上限仍可被 AI 降低，若也要固定需回退本次提交）；彻底回到原行为需回退本次提交（盘中使用 `config` 值，`style_controls` 字段会被忽略）。
+- 以上均在 `~/.hermes/.env` 修改后重启 `alpha-pilot-auto.service`；已有持仓不会被强制卖出。

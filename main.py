@@ -298,6 +298,11 @@ def cmd_style_shadow(args):
     from strategy.style_shadow import run_daily
     client = HiThinkClient(timeout=60)
     summary = run_daily(client=client if client.available else None)
+    try:  # 行业集中度上限用的行业缓存，盘后刷新（7天内不重复拉取）；失败只影响行业上限，不影响风格池
+        from data.industry_map import refresh_industry_map
+        summary["industry_map"] = refresh_industry_map()
+    except Exception as exc:  # noqa: BLE001
+        summary["industry_map"] = f"error: {type(exc).__name__}: {exc}"
     if summary.get("status") == "ok":
         # 学习闭环：按影子证据每周至多调整一次风格名额或持有期；失败不影响风格池本身。
         try:

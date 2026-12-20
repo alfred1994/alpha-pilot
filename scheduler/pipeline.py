@@ -369,13 +369,17 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
 
     与旧路径的差异：不使用技术分/综合分门槛与两轮稳定性确认；LLM 只能否决，
     超时/无响应/解析失败一律按否决处理。仓位固定为 STYLE_POSITION_WEIGHT（积极模式
-    不随熊市指令 max_weight/top_k 缩减），受 STYLE_MAX_TOTAL_EXPOSURE、持仓数上限与
-    每日新开仓上限约束；止损、回撤熔断、单日亏损停新仓仍由执行层负责。
+    不随熊市指令 max_weight/top_k 缩减），受总仓位上限、持仓数上限、每日新开仓上限与
+    单行业上限约束；总仓位上限与每日新开仓上限取当日有效 AI 指令的 style_controls
+    （已钳制在配置硬边界内），无指令时用配置值，只限制新开仓、不触发卖出。
+    止损、回撤熔断、单日亏损停新仓仍由执行层负责。
     """
-    from config import (MAX_POSITIONS, STYLE_MAX_DAILY_BUYS, STYLE_MAX_TOTAL_EXPOSURE,
-                        STYLE_MAX_VETO_REVIEWS, STYLE_MIN_FACTOR_SCORE, STYLE_POSITION_WEIGHT,
-                        STYLE_STOP_COOLDOWN_DAYS, STYLE_VETO_TIMEOUT)
+    from config import (MAX_POSITIONS, STYLE_MAX_PER_INDUSTRY, STYLE_MAX_VETO_REVIEWS,
+                        STYLE_MIN_FACTOR_SCORE, STYLE_POSITION_WEIGHT, STYLE_STOP_COOLDOWN_DAYS,
+                        STYLE_VETO_TIMEOUT)
+    from data.industry_map import load_industry_map
     from strategy import llm_veto
+    from strategy.directive import effective_style_controls
     from strategy.style_allocator import load_allocation
     from strategy.style_candidates import at_limit_up, select_style_candidates
 
@@ -398,10 +402,12 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
         return
     date = scan_date or plan.date
     weight = float(STYLE_POSITION_WEIGHT)
+    controls = effective_style_controls(directive)
+    max_exposure, max_daily_buys = controls["max_total_exposure"], controls["max_daily_buys"]
     exposure = max(0.0, 1.0 - cash / total_assets)
-    slots_by_exposure = int((STYLE_MAX_TOTAL_EXPOSURE - exposure) / weight + 1e-9)
+    slots_by_exposure = int((max_exposure - exposure) / weight + 1e-9)
     bought_today = sum(1 for p in positions.values() if str((p or {}).get("buy_date") or "")[:10] == date)
-    daily_left = STYLE_MAX_DAILY_BUYS - bought_today
+    daily_left = max_daily_buys - bought_today
     buy_budget = max(0, min(daily_left, slots_by_exposure, MAX_POSITIONS - len(positions)))
     allocation = allocation or load_allocation()
     stop_outs = _recent_stop_out_days(date, cooldown_days=STYLE_STOP_COOLDOWN_DAYS,
@@ -424,13 +430,20 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
             plan.hold_reasons[code] = f"HOLD_MIN_LOT(price={price:.2f}, weight={weight:.3f})"
         else:
             eligible.append(s)
+    industries = load_industry_map() if STYLE_MAX_PER_INDUSTRY > 0 else {}
     selected, reasons = select_style_candidates(
         eligible, min_factor_score=STYLE_MIN_FACTOR_SCORE, max_reviews=STYLE_MAX_VETO_REVIEWS,
-        quotas=allocation["slots"])
+        quotas=allocation["slots"], industry_cap=STYLE_MAX_PER_INDUSTRY, industry_of=industries.get,
+        held_codes=positions)
     plan.hold_reasons.update(reasons)
-    logger.info("[快链路-风格池] 候选%s 预检通过%s 送复核%s 可开仓%s (总仓位%.0f%% 单票%.1f%% 今日已开%s 名额%s)",
-                len(scored), len(eligible), len(selected), buy_budget, exposure * 100, weight * 100,
-                bought_today, allocation["slots"])
+    if STYLE_MAX_PER_INDUSTRY > 0:
+        unknown = [s["code"] for s in selected if s["code"] not in industries]
+        if not industries or unknown:  # 行业未知不拦截，但要可见：缓存缺失时该上限等于关闭
+            logger.info("[快链路-风格池] 行业上限%s: 缓存%s只，入选中行业未知%s只(不受限)%s",
+                        STYLE_MAX_PER_INDUSTRY, len(industries), len(unknown), unknown[:6])
+    logger.info("[快链路-风格池] 候选%s 预检通过%s 送复核%s 可开仓%s (总仓位%.0f%%/上限%.0f%% 单票%.1f%% 今日已开%s/%s 名额%s 参数来源%s)",
+                len(scored), len(eligible), len(selected), buy_budget, exposure * 100, max_exposure * 100,
+                weight * 100, bought_today, max_daily_buys, allocation["slots"], controls["source"])
     if not selected:
         return
     if directive and not directive.get("valid_for_date", True):
@@ -438,8 +451,8 @@ def _style_pool_orders(plan, scored, *, directive, regime, remaining, account=No
             plan.hold_reasons[s["code"]] = "HOLD_STALE_DIRECTIVE(当日策略未生成，禁止旧指令开仓)"
         return
     if buy_budget <= 0:
-        reason = (f"HOLD_BUY_BUDGET(今日已开{bought_today}/上限{STYLE_MAX_DAILY_BUYS})" if daily_left <= 0 else
-                  f"HOLD_EXPOSURE_CAP(仓位{exposure:.0%}/上限{STYLE_MAX_TOTAL_EXPOSURE:.0%} 持仓{len(positions)}/{MAX_POSITIONS})")
+        reason = (f"HOLD_BUY_BUDGET(今日已开{bought_today}/上限{max_daily_buys})" if daily_left <= 0 else
+                  f"HOLD_EXPOSURE_CAP(仓位{exposure:.0%}/上限{max_exposure:.0%} 持仓{len(positions)}/{MAX_POSITIONS})")
         for s in selected:
             plan.hold_reasons[s["code"]] = reason
         return
@@ -2589,6 +2602,9 @@ def _run_review_impl(*, resume_snapshot: dict = None) -> PipelineResult:
                             f"{directive['version']} {directive['effective_date']}生效 | "
                             f"{directive['intent']} | Top{directive['params']['top_k']} "
                             f"最低分{directive['params']['min_score']:.0f}"
+                            + (" | 风格池参数 " + json.dumps(
+                                {k: v for k, v in directive["style_controls"].items() if k != "reason"})
+                               if directive.get("style_controls") else "")
                         ),
                     ))
                 else:
