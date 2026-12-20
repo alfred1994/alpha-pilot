@@ -106,6 +106,34 @@ class ParsingTests(unittest.TestCase):
                 sources.fetch_espn("2026-10-31", session=down)
             self.assertEqual(down.calls, sources.RETRY_ATTEMPTS, "有限重试，不无限等待")
 
+    def test_espn_falls_back_to_next_host_on_403(self):
+        import requests
+
+        class Response:
+            def __init__(self, status):
+                self.status_code = status
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise requests.HTTPError(f"{self.status_code}")
+            def json(self):
+                return espn(line="POR -2.5")
+
+        class Session:
+            def __init__(self, blocked):
+                self.blocked, self.urls = blocked, []
+            def get(self, url, **kwargs):
+                self.urls.append(url)
+                return Response(403 if any(host in url for host in self.blocked) else 200)
+
+        first_blocked = Session({sources.ESPN_HOSTS[0]})
+        self.assertEqual(len(sources.fetch_espn("2026-10-31", session=first_blocked)), 1)
+        self.assertEqual([url.split("/")[2] for url in first_blocked.urls], list(sources.ESPN_HOSTS))
+        injuries_blocked = Session({sources.ESPN_HOSTS[0]})
+        sources.fetch_injuries(session=injuries_blocked)
+        self.assertTrue(injuries_blocked.urls[-1].endswith("/injuries"))
+        with self.assertRaises(requests.HTTPError):
+            sources.fetch_espn("2026-10-31", session=Session(set(sources.ESPN_HOSTS)))
+
 
 class SignalTests(unittest.TestCase):
     def test_point_value_is_monotonic_and_symmetric(self):
@@ -274,6 +302,19 @@ class JobTests(unittest.TestCase):
         with store.session(self.db) as conn:
             pick = dict(conn.execute("SELECT result, pnl, close_ref, clv FROM picks WHERE strategy='sharp'").fetchone())
         self.assertEqual(pick, {"result": "输", "pnl": -1.0, "close_ref": -2.5, "clv": 4.0})
+
+    def test_capture_survives_espn_failure_for_one_day(self):
+        self.run_picks("客队让1.5分")
+
+        def flaky(day):
+            if day == "2026-10-31":
+                raise RuntimeError("403")
+            return []
+
+        result = jobs.run_capture(now=datetime(2026, 10, 31, 22, 30, tzinfo=BJ), db_path=self.db,
+                                  fetch_injuries=no_injuries, fetch_espn=flaky, fetch_jc=self.fake_jc("客队让1.5分"))
+        self.assertEqual((result["status"], result["espn_errors"]), ("ok", 1))
+        self.assertEqual(result["tracked"], 1, "国际线失败时竞彩跟踪照常进行")
 
     def test_parlay_only_legs_settle_as_one_ticket(self):
         with store.session(self.db) as conn:

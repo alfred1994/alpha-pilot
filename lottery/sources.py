@@ -23,8 +23,10 @@ from lottery.teams import ABBR2KEY, CN2KEY
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 JC_URL = "https://trade.500.com/jclq/"
-ESPN_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
-ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+# site.api 的 Akamai 边缘会对部分机房 IP 返回 403（2026-12 起生产机被拦），同一接口的
+# site.web.api 走另一套入口且未被拦，所以它在前；任一主机 HTTP 报错就换下一个。
+ESPN_HOSTS = ("site.web.api.espn.com", "site.api.espn.com")
+ESPN_NBA_PATH = "/apis/site/v2/sports/basketball/nba"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0"}
 TIMEOUT = 25
 RETRY_ATTEMPTS = 3
@@ -178,9 +180,17 @@ def parse_espn(payload: dict) -> List[dict]:
     return out
 
 
+def _get_espn(endpoint: str, params: dict, session=None):
+    for index, host in enumerate(ESPN_HOSTS):
+        try:
+            return _get(f"https://{host}{ESPN_NBA_PATH}/{endpoint}", params, session)
+        except requests.HTTPError:
+            if index == len(ESPN_HOSTS) - 1:
+                raise
+
+
 def fetch_espn(day: str, session=None) -> List[dict]:
-    response = _get(ESPN_URL, {"dates": day.replace("-", "")}, session)
-    return parse_espn(response.json())
+    return parse_espn(_get_espn("scoreboard", {"dates": day.replace("-", "")}, session).json())
 
 
 def parse_injuries(payload: dict) -> List[dict]:
@@ -202,8 +212,7 @@ def parse_injuries(payload: dict) -> List[dict]:
 
 
 def fetch_injuries(session=None) -> List[dict]:
-    response = _get(ESPN_INJURIES_URL, {}, session)
-    return parse_injuries(response.json())
+    return parse_injuries(_get_espn("injuries", {}, session).json())
 
 
 def now_beijing() -> datetime:
