@@ -389,20 +389,83 @@ class StyleDirectiveControlsTest(unittest.TestCase):
 
 
 class IndustryMapTest(unittest.TestCase):
-    def test_refresh_writes_cache_skips_when_fresh_and_keeps_old_on_failure(self):
+    BANK = "J66货币金融服务"
+
+    @staticmethod
+    def rows(*pairs):
+        return [["2026-12-14", ("sh." if c.startswith("6") else "sz.") + c, "名", ind, "证监会行业分类"] for c, ind in pairs]
+
+    def test_refresh_only_fetches_missing_codes_and_merges(self):
         from data import industry_map
-        rows = [["2026-12-14", "sh.600000", "浦发银行", "J66货币金融服务", "证监会行业分类"],
-                ["2026-12-14", "sh.600001", "邯郸钢铁", "", "证监会行业分类"],
-                ["2026-12-14", "sz.000001", "平安银行", "J66货币金融服务", "证监会行业分类"]]
+        calls = []
+
+        def fetch(bs_codes):
+            calls.append(list(bs_codes))
+            return {"data": self.rows(("600000", self.BANK), ("000001", self.BANK), ("600001", ""))}
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "industry_map.json")
             self.assertEqual(industry_map.load_industry_map(path), {})  # 缺文件：空表
-            self.assertEqual(industry_map.refresh_industry_map(path, fetch=lambda: {"data": rows}), 2)
-            self.assertEqual(industry_map.load_industry_map(path),
-                             {"600000": "J66货币金融服务", "000001": "J66货币金融服务"})
-            self.assertIsNone(industry_map.refresh_industry_map(path, fetch=lambda: 1 / 0))  # 未过期不重拉
-            self.assertIsNone(industry_map.refresh_industry_map(path, force=True, fetch=lambda: None))
-            self.assertEqual(len(industry_map.load_industry_map(path)), 2)  # 拉取失败保留旧缓存
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "000001", "600001", "bad"], path, fetch=fetch), 2)
+            self.assertEqual(calls[0], ["sz.000001", "sh.600000", "sh.600001"])  # 前缀按板块映射，非法代码丢弃
+            self.assertEqual(industry_map.load_industry_map(path), {"600000": self.BANK, "000001": self.BANK})
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "000001"], path, fetch=fetch), 0)
+            self.assertEqual(len(calls), 1)  # 已缓存的不再联网
+
+    def test_partial_or_failed_fetch_never_shrinks_existing_cache(self):
+        from data import industry_map
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "industry_map.json")
+            industry_map.refresh_industry_map(["600000", "000001"], path,
+                                              fetch=lambda c: {"data": self.rows(("600000", self.BANK), ("000001", self.BANK))})
+            before = dict(industry_map.load_industry_map(path))
+            self.assertIsNone(industry_map.refresh_industry_map(["600036"], path, fetch=lambda c: None))  # 整体失败
+            self.assertEqual(industry_map.refresh_industry_map(["600036", "601398"], path,
+                             fetch=lambda c: {"data": self.rows(("601398", self.BANK))}), 1)  # 残缺：只补拿到的
+            self.assertEqual(industry_map.refresh_industry_map(["600036"], path, fetch=lambda c: {"data": []}), 0)
+            now = industry_map.load_industry_map(path)
+            self.assertEqual({k: now[k] for k in before}, before)
+            self.assertNotIn("600036", now)  # 没拿到的留空（按未知处理），等下次补
+
+    def test_worker_relogins_after_session_drop_and_returns_partial_on_deadline(self):
+        from data import history
+
+        class FakeResult:
+            def __init__(self, code, error):
+                self.error_code, self._rows = error, ([["d", code, "名", "J66货币金融服务", "c"]] if error == "0" else [])
+
+            def next(self):
+                if self._rows and not getattr(self, "_got", False):
+                    self._got = True
+                    return True
+                return False
+
+            def get_row_data(self):
+                return self._rows[0]
+
+        class FakeBs:
+            def __init__(self):
+                self.logins, self.drop_next = 0, True
+
+            def login(self):
+                self.logins += 1
+
+            def logout(self):
+                pass
+
+            def query_stock_industry(self, code):
+                if self.drop_next:
+                    self.drop_next = False
+                    return FakeResult(code, "10001001")  # 用户未登录
+                return FakeResult(code, "0")
+        fake = FakeBs()
+        with patch.object(history, "bs", fake), patch("time.sleep"):
+            result = history._query_stock_industry_rows(("sh.600000", "sz.000001"))
+        self.assertEqual([r[1] for r in result["data"]], ["sh.600000", "sz.000001"])
+        self.assertEqual((result["failed"], fake.logins), ([], 2))  # 掉线后重新登录并重试成功
+        fake.drop_next = True
+        with patch.object(history, "bs", fake), patch("time.sleep"):
+            result = history._query_stock_industry_rows(("sh.600000",), deadline=-1)  # 超时：带已有结果返回
+        self.assertEqual(result["data"], [])
 
 
 class StopCooldownLookupTest(unittest.TestCase):

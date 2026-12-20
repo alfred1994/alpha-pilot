@@ -298,9 +298,9 @@ def cmd_style_shadow(args):
     from strategy.style_shadow import run_daily
     client = HiThinkClient(timeout=60)
     summary = run_daily(client=client if client.available else None)
-    try:  # 行业集中度上限用的行业缓存，盘后刷新（7天内不重复拉取）；失败只影响行业上限，不影响风格池
-        from data.industry_map import refresh_industry_map
-        summary["industry_map"] = refresh_industry_map()
+    try:  # 行业集中度上限用的行业缓存：只补持仓+最新风格池里缺失的代码；失败只影响行业上限，不影响风格池
+        from data.industry_map import live_codes, refresh_industry_map
+        summary["industry_map"] = refresh_industry_map(live_codes())
     except Exception as exc:  # noqa: BLE001
         summary["industry_map"] = f"error: {type(exc).__name__}: {exc}"
     if summary.get("status") == "ok":

@@ -279,7 +279,8 @@ MAX_POSITIONS=12
 ### 10.1 单行业上限
 
 - `STYLE_MAX_PER_INDUSTRY`（默认 3，`0` 关闭）：当前持仓加本轮已入选的同行业只数达到上限时，该候选记为 `HOLD_INDUSTRY_CAP(行业已N/上限K)`，名额由同风格下一名顶上（逻辑在 `select_style_candidates` 内，保持名额轮转语义）。
-- 行业来源：证监会行业分类（Baostock `query_stock_industry`，一次请求全市场，例如银行为 `J66货币金融服务`），缓存在 `data/industry_map.json`（已被 `.gitignore` 忽略）。盘中只读缓存、不联网；盘后 `python main.py --style-shadow` 末尾调用 `refresh_industry_map()`，缓存 7 天内不重拉，拉取失败保留旧缓存。
+- 行业来源：证监会行业分类（Baostock `query_stock_industry(code=…)`，例如银行为 `J66货币金融服务`），缓存在 `data/industry_map.json`（已被 `.gitignore` 忽略）。盘中只读缓存、不联网。不拉全市场：生产服务器上全量请求会被服务端中途断会话（`10001001 用户未登录`，只返回 500~3000 条），所以改为逐只查询。
+- 刷新：盘后 `python main.py --style-shadow` 末尾调用 `refresh_industry_map(live_codes())`，只为“当前持仓 + 最新风格池”里缓存缺失的代码补行业（首次约 45 只，之后每天几只），会话掉线自动重新登录重试。结果只合并进缓存：拉取失败或不全时已有缓存原样保留，缺口下次再补，不会被残缺数据覆盖。
 - 行业未知（缓存缺失或该代码无分类）的股票不受限，并在日志中记录 `行业上限…行业未知N只`。**缓存缺失时该上限等于未开启**，部署后需先手工生成一次缓存（见下）。
 - 粒度为证监会二级行业，制造业被拆成多个二级类（如 `C39`、`C35`），不会整体被一个上限卡死。
 
@@ -310,9 +311,9 @@ MAX_POSITIONS=12
 
 ### 10.3 部署与验证
 
-1. 合并后在服务器生成行业缓存（一次性）：`python -c "from data.industry_map import refresh_industry_map; print(refresh_industry_map(force=True))"`，应输出约 5000 的条数；`data/industry_map.json` 存在。之后每次盘后 `--style-shadow` 自动按 7 天刷新。
+1. 合并后在服务器生成行业缓存（一次性，约 20~40 秒；若之前跑过旧版全量刷新，先删除残缺的 `data/industry_map.json`，否则已缓存的代码不会重查，但缺的代码仍会被补齐）：`python -c "from data.industry_map import live_codes, refresh_industry_map; print(refresh_industry_map(live_codes()))"`，应输出新增条数（首次约等于持仓+三个风格池的去重代码数）；之后每次盘后 `--style-shadow` 自动补齐。
 2. `systemctl --user restart alpha-pilot-auto.service`。
-3. 盘中日志出现 `[快链路-风格池] 行业上限3: 缓存N只…`，N 约 5000；候选里银行超过 3 只时 `candidate_outcomes.hold_reason` 出现 `HOLD_INDUSTRY_CAP(`。
+3. 盘中日志出现 `[快链路-风格池] 行业上限3: 缓存N只…`，且“入选中行业未知”为 0 只；候选里银行超过 3 只时 `candidate_outcomes.hold_reason` 出现 `HOLD_INDUSTRY_CAP(`。
 4. 下一次日终复盘后：日报的“下一轮参数”之后有 `风格池参数(AI生效)`；次日扫描日志 `参数来源ai_directive`。
 
 ### 10.4 回滚
