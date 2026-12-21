@@ -176,11 +176,8 @@ class MarketData:
             return [], {"fresh": False, "refresh_error": type(exc).__name__}
 
     def industries(self, codes: List[str]) -> Dict[str, str]:
-        try:
-            from data.industry_map import load_industry_map
-            mapping = load_industry_map()
-        except Exception:  # noqa: BLE001 - 行业表缺失时视为行业未知（护栏不限制）
-            return {}
+        from data.industry_map import load_industry_map   # 缓存缺失/损坏时返回空表：行业未知视为不受限
+        mapping = load_industry_map()
         return {c: mapping[c] for c in codes if c in mapping}
 
     def sentiment(self, codes: List[str]) -> dict:
