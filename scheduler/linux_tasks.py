@@ -13,6 +13,7 @@ Linux/Hermes无人值守任务脚本生成器
   - run_laya_text.sh: 盘后 Laya 财经文本情绪评分（须当天跑）
   - run_style_shadow.sh: 盘后等比复权日线同步 + 风格池/因子分影子记录
   - run_lottery_picks.sh / run_lottery_capture.sh: 体彩 NBA 纸面出单 / 收盘线与比分采集结算
+  - run_ai_agent.sh: AI 自主交易员（独立纸面账户，需 AGENT_ENABLED=1；单元默认只安装不启用，见 docs/ai-agent.md）
   - install_systemd_user.sh: 安装并启用用户级systemd服务/定时器
   - uninstall_systemd_user.sh: 停用并删除用户级systemd服务/定时器
 
@@ -301,9 +302,9 @@ exit "$restart_exit"
 
 
 def _service_unit(description: str, script_path: str,
-                  restart: bool = False) -> str:
+                  restart: bool = False, restart_policy: str = "always") -> str:
     """生成systemd service unit"""
-    restart_block = "\nRestart=always\nRestartSec=10" if restart else ""
+    restart_block = f"\nRestart={restart_policy}\nRestartSec=10" if restart else ""
     return f"""[Unit]
 Description={description}
 After=network-online.target
@@ -396,6 +397,7 @@ def _expected_paths(output_dir: str, service_prefix: str = DEFAULT_SERVICE_PREFI
         "run_style_shadow": join(output_dir, "run_style_shadow.sh"),
         "run_lottery_picks": join(output_dir, "run_lottery_picks.sh"),
         "run_lottery_capture": join(output_dir, "run_lottery_capture.sh"),
+        "run_ai_agent": join(output_dir, "run_ai_agent.sh"),
         "install": join(output_dir, "install_systemd_user.sh"),
         "uninstall": join(output_dir, "uninstall_systemd_user.sh"),
         "units_dir": units_dir,
@@ -424,6 +426,7 @@ def _expected_paths(output_dir: str, service_prefix: str = DEFAULT_SERVICE_PREFI
         "lottery_picks_timer": join(units_dir, _unit_name(service_prefix, "lottery-picks", "timer")),
         "lottery_capture_service": join(units_dir, _unit_name(service_prefix, "lottery-capture")),
         "lottery_capture_timer": join(units_dir, _unit_name(service_prefix, "lottery-capture", "timer")),
+        "agent_service": join(units_dir, _unit_name(service_prefix, "agent")),
     })
     return paths
 
@@ -454,6 +457,7 @@ def _install_script(config: LinuxTaskConfig, paths: Dict[str, str]) -> str:
         os.path.basename(paths["lottery_picks_timer"]),
         os.path.basename(paths["lottery_capture_service"]),
         os.path.basename(paths["lottery_capture_timer"]),
+        os.path.basename(paths["agent_service"]),
     ]
     unit_lines = "\n".join(
         f"install -m 0644 { _sh_quote(_join_target_path(paths['units_dir'], unit)) } \"$SYSTEMD_USER_DIR/{unit}\""
@@ -465,7 +469,7 @@ set -euo pipefail
 SYSTEMD_USER_DIR="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
 mkdir -p "$SYSTEMD_USER_DIR"
 
-chmod +x {_sh_quote(paths['run_auto'])} {_sh_quote(paths['restart_auto'])} {_sh_quote(paths['run_doctor'])} {_sh_quote(paths['run_report'])} {_sh_quote(paths['run_status'])} {_sh_quote(paths['run_closure_repair'])} {_sh_quote(paths['run_research_sync'])} {_sh_quote(paths['run_pooled_ml'])} {_sh_quote(paths['run_db_maintenance'])} {_sh_quote(paths['run_laya_text'])} {_sh_quote(paths['run_style_shadow'])} {_sh_quote(paths['run_lottery_picks'])} {_sh_quote(paths['run_lottery_capture'])}
+chmod +x {_sh_quote(paths['run_auto'])} {_sh_quote(paths['restart_auto'])} {_sh_quote(paths['run_doctor'])} {_sh_quote(paths['run_report'])} {_sh_quote(paths['run_status'])} {_sh_quote(paths['run_closure_repair'])} {_sh_quote(paths['run_research_sync'])} {_sh_quote(paths['run_pooled_ml'])} {_sh_quote(paths['run_db_maintenance'])} {_sh_quote(paths['run_laya_text'])} {_sh_quote(paths['run_style_shadow'])} {_sh_quote(paths['run_lottery_picks'])} {_sh_quote(paths['run_lottery_capture'])} {_sh_quote(paths['run_ai_agent'])}
 {unit_lines}
 
 systemctl --user daemon-reload
@@ -481,6 +485,7 @@ systemctl --user enable --now {os.path.basename(paths['laya_text_timer'])}
 systemctl --user enable --now {os.path.basename(paths['style_shadow_timer'])}
 systemctl --user enable --now {os.path.basename(paths['lottery_picks_timer'])}
 systemctl --user enable --now {os.path.basename(paths['lottery_capture_timer'])}
+# AI 自主交易员单元只安装不启用；启用见 docs/ai-agent.md（需 AGENT_ENABLED=1 并显式 enable）
 
 cat <<'EOF'
 AlphaPilot systemd --user tasks installed.
@@ -522,6 +527,7 @@ def _uninstall_script(service_prefix: str) -> str:
         _unit_name(service_prefix, "lottery-picks", "timer"),
         _unit_name(service_prefix, "lottery-capture"),
         _unit_name(service_prefix, "lottery-capture", "timer"),
+        _unit_name(service_prefix, "agent"),
     ]
     units_text = " ".join(units)
     return f"""#!/usr/bin/env bash
@@ -597,10 +603,14 @@ def generate_linux_task_scripts(
         ),
         paths["run_lottery_picks"]: _runner_script(project_dir, python_cmd, "--lottery-picks", "lottery_picks.log", hermes_env_file, timeout_seconds=300),
         paths["run_lottery_capture"]: _runner_script(project_dir, python_cmd, "--lottery-capture", "lottery_capture.log", hermes_env_file, timeout_seconds=300),
+        paths["run_ai_agent"]: _runner_script(project_dir, python_cmd, "--ai-agent", "ai_agent.log", hermes_env_file),
         paths["install"]: _install_script(config, target_paths),
         paths["uninstall"]: _uninstall_script(service_prefix),
     }
     units = {
+        # AGENT_ENABLED 未开启时进程正常退出(0)，on-failure 不会拉起；崩溃才重启
+        paths["agent_service"]: _service_unit("AlphaPilot AI自主交易员（独立纸面账户，默认不启用）", target_paths["run_ai_agent"],
+                                              restart=True, restart_policy="on-failure"),
         paths["auto_service"]: _service_unit("AlphaPilot 模拟盘自动盯盘长驻循环", target_paths["run_auto"], restart=True),
         paths["auto_restart_service"]: _oneshot_service_unit("AlphaPilot 自动盘Watchdog重启", target_paths["restart_auto"], timeout_start_sec=240),
         paths["auto_restart_timer"]: _interval_timer_unit(
@@ -653,7 +663,7 @@ def generate_linux_task_scripts(
     for path, content in {**scripts, **units}.items():
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
-    for key in SCRIPT_KEYS:
+    for key in SCRIPT_KEYS + ["run_ai_agent"]:
         _chmod_executable(paths[key])
     return paths
 
