@@ -54,6 +54,7 @@ class AgentSettings:
     recent_decisions: int = 5
     llm_timeout: int = 120
     llm_max_tokens: int = 4000
+    reflect_enabled: bool = True   # 收盘后每日复盘；AGENT_REFLECT=0 关闭（手册里已有的经验仍会进提示词）
 
     @classmethod
     def from_env(cls, env: Mapping = None) -> "AgentSettings":
@@ -90,6 +91,7 @@ class AgentSettings:
             recent_decisions=_int(env, "AGENT_RECENT_DECISIONS", 5),
             llm_timeout=_int(env, "AGENT_LLM_TIMEOUT", 120),
             llm_max_tokens=_int(env, "AGENT_LLM_MAX_TOKENS", 4000),
+            reflect_enabled=str(env.get("AGENT_REFLECT", "1")).strip().lower() in ("1", "true", "yes", "on"),
         )
         settings.validate()
         return settings

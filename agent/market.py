@@ -166,6 +166,29 @@ class MarketData:
                 "last_date": str(series.index[-1]),
             }
 
+    def closes(self, codes: List[str], start: str, end: str) -> Dict[str, list]:
+        """事后评估用：{code: [(date, 复权收盘, 不复权收盘)]}，按日期升序；日线库读不到返回空。"""
+        try:
+            panel = self._adjusted().load_panel(start, end, codes=list(codes), db_path=self.adjusted_db)
+        except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
+            logger.warning("日线收盘序列不可用: %s", type(exc).__name__)
+            return {}
+        adj, raw = panel.get("close"), panel.get("raw_close")
+        if adj is None or raw is None:
+            return {}
+        return {c: [(str(d), float(v), float(raw.at[d, c])) for d, v in adj[c].dropna().items() if raw.at[d, c] == raw.at[d, c]]
+                for c in codes if c in adj.columns}
+
+    def hs300_closes(self, end: str) -> Dict[str, float]:
+        """沪深300 日收盘 {date: close}（截至 end）；取不到返回空，调用方据此推迟评估而不是写入缺失基准。"""
+        try:
+            from data.benchmark import load_hs300_history
+            frame = load_hs300_history(end)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("沪深300 历史不可用: %s", type(exc).__name__)
+            return {}
+        return {} if frame is None else {str(d)[:10]: float(c) for d, c in zip(frame["date"], frame["close"])}
+
     # ── 候选来源 / 行业 / 情绪 ───────────────────────────────────────
     def pool_candidates(self, today: str) -> Tuple[List[dict], dict]:
         from strategy.style_candidates import load_style_candidates

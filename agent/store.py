@@ -1,4 +1,4 @@
-"""AI 交易员日志库：决策、订单、退出计划、每日快照、经验手册（Phase 2 填充）。
+"""AI 交易员日志库：决策、订单、退出计划、每日快照、事后评估、每日复盘与经验手册。
 
 与 PaperAccount 共用同一个 SQLite 文件（data/ai_agent.db），表名都带 agent_ 前缀；
 建表全部 IF NOT EXISTS，重复运行幂等，不触碰 PaperAccount 使用的 user_version。
@@ -34,6 +34,16 @@ SCHEMA = (
         id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, created TEXT NOT NULL,
         text TEXT NOT NULL, evidence TEXT, falsification TEXT,
         status TEXT NOT NULL DEFAULT 'active', expires TEXT)""",
+    """CREATE TABLE IF NOT EXISTS agent_outcomes (
+        agent_id TEXT NOT NULL, order_id INTEGER NOT NULL, horizon INTEGER NOT NULL,
+        code TEXT NOT NULL, side TEXT NOT NULL, trade_date TEXT NOT NULL, eval_date TEXT NOT NULL,
+        ret_pct REAL, hs300_ret_pct REAL, plan_hit TEXT, plan_day INTEGER,
+        PRIMARY KEY (agent_id, order_id, horizon))""",
+    """CREATE TABLE IF NOT EXISTS agent_reflections (
+        agent_id TEXT NOT NULL, trade_date TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, prompt TEXT,
+        raw_response TEXT, parsed TEXT, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+        error TEXT, attempts INTEGER NOT NULL DEFAULT 1, created_at TEXT,
+        PRIMARY KEY (agent_id, trade_date))""",
     """CREATE TABLE IF NOT EXISTS agent_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, ts TEXT NOT NULL,
         kind TEXT NOT NULL, detail TEXT)""",
@@ -119,6 +129,10 @@ class AgentStore:
         row = self._one("SELECT MAX(ts) AS ts FROM agent_decisions WHERE agent_id=? AND dry_run=0", (self.agent_id,))
         return row["ts"] if row else None
 
+    def decisions_on(self, trade_date: str) -> List[dict]:
+        return self._all("SELECT id, ts, trigger, parsed FROM agent_decisions WHERE agent_id=? AND trade_date=? AND dry_run=0 "
+                         "AND status='done' ORDER BY ts", (self.agent_id, trade_date))
+
     def recent_decisions(self, limit: int) -> List[dict]:
         return self._all("SELECT id, ts, trigger, parsed, status FROM agent_decisions WHERE agent_id=? AND dry_run=0 "
                          "AND status='done' ORDER BY ts DESC LIMIT ?", (self.agent_id, limit))
@@ -153,6 +167,13 @@ class AgentStore:
 
     def orders_of(self, decision_id: str) -> List[dict]:
         return self._all("SELECT * FROM agent_orders WHERE decision_id=? AND agent_id=? ORDER BY id", (decision_id, self.agent_id))
+
+    def orders_on(self, trade_date: str) -> List[dict]:
+        """当日真实决策与系统退出的成交/拒绝/失败订单（排除 dry-run 决策留下的拒绝记录）。"""
+        return self._all(
+            "SELECT * FROM agent_orders WHERE agent_id=? AND substr(ts,1,10)=? AND status IN ('filled','rejected','failed') "
+            "AND (decision_id LIKE 'exit:%' OR decision_id IN (SELECT id FROM agent_decisions WHERE agent_id=? AND dry_run=0)) "
+            "ORDER BY id", (self.agent_id, trade_date, self.agent_id))
 
     def pending_orders(self) -> List[dict]:
         return self._all("SELECT * FROM agent_orders WHERE agent_id=? AND status='submitted'", (self.agent_id,))
@@ -205,6 +226,12 @@ class AgentStore:
         return self._one("SELECT * FROM agent_snapshots WHERE agent_id=? AND date<? ORDER BY date DESC LIMIT 1",
                          (self.agent_id, date))
 
+    def snapshot(self, date: str) -> Optional[dict]:
+        return self._one("SELECT * FROM agent_snapshots WHERE agent_id=? AND date=?", (self.agent_id, date))
+
+    def first_snapshot(self) -> Optional[dict]:
+        return self._one("SELECT * FROM agent_snapshots WHERE agent_id=? ORDER BY date LIMIT 1", (self.agent_id,))
+
     def has_snapshot(self, date: str) -> bool:
         return self._one("SELECT 1 AS x FROM agent_snapshots WHERE agent_id=? AND date=?", (self.agent_id, date)) is not None
 
@@ -223,5 +250,69 @@ class AgentStore:
 
     def active_playbook(self, now: str, limit: int = 10) -> List[dict]:
         return self._all(
-            "SELECT id, created, text, evidence, falsification FROM agent_playbook WHERE agent_id=? AND status='active' "
+            "SELECT id, created, text, evidence, falsification, expires FROM agent_playbook WHERE agent_id=? AND status='active' "
             "AND (expires IS NULL OR expires='' OR expires>?) ORDER BY id DESC LIMIT ?", (self.agent_id, now, limit))
+
+    # ── 事后评估 ──────────────────────────────────────────────────────
+    def filled_orders(self, since_date: str) -> List[dict]:
+        return self._all("SELECT * FROM agent_orders WHERE agent_id=? AND status='filled' AND ts>=? ORDER BY id",
+                         (self.agent_id, since_date))
+
+    def outcome_keys(self) -> set:
+        return {(r["order_id"], r["horizon"]) for r in self._all(
+            "SELECT order_id, horizon FROM agent_outcomes WHERE agent_id=?", (self.agent_id,))}
+
+    def save_outcomes(self, rows: List[dict]):
+        with closing(self._connect()) as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO agent_outcomes (agent_id, order_id, horizon, code, side, trade_date, eval_date, "
+                "ret_pct, hs300_ret_pct, plan_hit, plan_day) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                [(self.agent_id, r["order_id"], r["horizon"], r["code"], r["side"], r["trade_date"], r["eval_date"],
+                  r["ret_pct"], r["hs300_ret_pct"], r.get("plan_hit"), r.get("plan_day")) for r in rows])
+            conn.commit()
+
+    def outcomes_between(self, after: str, upto: str) -> List[dict]:
+        """eval_date 落在 (after, upto] 内的评估，即上次复盘之后新成熟的那些。"""
+        return self._all("SELECT * FROM agent_outcomes WHERE agent_id=? AND eval_date>? AND eval_date<=? "
+                         "ORDER BY eval_date, order_id, horizon", (self.agent_id, after or "", upto))
+
+    # ── 每日复盘 ──────────────────────────────────────────────────────
+    def reflection(self, trade_date: str) -> Optional[dict]:
+        return self._one("SELECT * FROM agent_reflections WHERE agent_id=? AND trade_date=?", (self.agent_id, trade_date))
+
+    def last_reflection(self, before: str) -> Optional[dict]:
+        return self._one("SELECT * FROM agent_reflections WHERE agent_id=? AND status='done' AND trade_date<? "
+                         "ORDER BY trade_date DESC LIMIT 1", (self.agent_id, before))
+
+    def playbook_all_active(self) -> List[dict]:
+        """所有 status=active 的经验（含已过期但尚未标记的），复盘时用来判断与清理。"""
+        return self._all("SELECT id, created, text, evidence, falsification, expires FROM agent_playbook "
+                         "WHERE agent_id=? AND status='active' ORDER BY id", (self.agent_id,))
+
+    def save_reflection(self, trade_date: str, row: dict, playbook: dict = None) -> List[int]:
+        """复盘行与手册变更在同一个事务里提交：要么全部生效，要么都不动。
+
+        playbook = {"changes": [(id, {列: 值})], "lessons": [{created, text, evidence, falsification, expires}]}；
+        为 None（失败/干跑之外的写入）时不碰手册，也不做过期标记。返回新经验的 id。
+        """
+        ids = []
+        with closing(self._connect()) as conn:
+            if playbook is not None:
+                conn.execute("UPDATE agent_playbook SET status='expired' WHERE agent_id=? AND status='active' "
+                             "AND expires IS NOT NULL AND expires<>'' AND expires<=?", (self.agent_id, trade_date))
+                for pid, cols in playbook["changes"]:
+                    conn.execute(f"UPDATE agent_playbook SET {', '.join(f'{k}=?' for k in cols)} WHERE id=? AND agent_id=?",
+                                 (*cols.values(), pid, self.agent_id))
+                for lesson in playbook["lessons"]:
+                    cur = conn.execute("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, expires) "
+                                       "VALUES (?,?,?,?,?,?)", (self.agent_id, lesson["created"], lesson["text"], lesson["evidence"],
+                                                                lesson["falsification"], lesson["expires"]))
+                    ids.append(cur.lastrowid)
+            if row.get("parsed") is not None and not isinstance(row["parsed"], str):
+                row = {**row, "parsed": _j(row["parsed"])}
+            cols = ("status", "summary", "prompt", "raw_response", "parsed", "model", "prompt_tokens", "completion_tokens",
+                    "error", "attempts", "created_at")
+            conn.execute(f"INSERT OR REPLACE INTO agent_reflections (agent_id, trade_date, {', '.join(cols)}) "
+                         f"VALUES (?,?,{','.join('?' * len(cols))})", (self.agent_id, trade_date, *(row.get(c) for c in cols)))
+            conn.commit()
+        return ids
