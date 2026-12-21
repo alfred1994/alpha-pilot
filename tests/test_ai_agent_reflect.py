@@ -371,6 +371,36 @@ class FailureTests(ReflectBase):
         self.assertEqual([(r["text"], r["status"]) for r in self.rows(engine, "agent_playbook")], [("旧经验", "active")])
 
 
+class OrderAttributionTests(ReflectBase):
+    def test_rejected_and_failed_orders_are_labelled_guardrail_vs_system(self):
+        engine = self.make()
+        store = engine.store
+        stamp = "2026-12-21 10:10:00"
+        store.record_rejection("b1", "600002", "buy", ts=stamp, name="乙", requested={}, status="rejected", reason="持仓数已达上限10只")
+        store.record_rejection("b1", "600003", "buy", ts=stamp, name="丙", requested={}, status="rejected", reason="行情无效或过期: 过期")
+        store.record_rejection("b1", "600004", "buy", ts=stamp, name="丁", requested={}, status="rejected", reason="缺少20日均成交额，无法核验流动性")
+        store.begin_order("b1", "600005", "buy", ts=stamp, name="戊", requested={}, shares=100, price=10.0)
+        store.finish_order("b1", "600005", "buy", status="failed", reason="账户引擎拒绝成交：拒绝交易: 600005 行情无效或价格不一致: 行情已过期(15047秒)")
+        store.begin_order("b1", "600006", "buy", ts=stamp, name="己", requested={}, shares=100, price=10.0)
+        store.finish_order("b1", "600006", "buy", status="failed", reason="账户引擎拒绝成交：可用资金不足")
+        lines = {l.split()[0]: l for l in reflect.build_input(engine, "2026-12-21", [], []).splitlines() if l[:1].isdigit()}
+        self.assertIn("rejected(决策)[护栏]", lines["600002"])
+        self.assertIn("[系统/数据]", lines["600003"])
+        self.assertIn("[系统/数据]", lines["600004"])
+        self.assertIn("failed(决策)[系统/数据]", lines["600005"])
+        self.assertIn("行情已过期(15047秒)", lines["600005"])                 # 真实原因进入复盘输入
+        self.assertIn("[系统/数据]", lines["600006"])
+        self.assertNotIn("[护栏]", lines["600001"])                          # 成交单不打标签
+        self.assertNotIn("[系统/数据]", lines["600001"])
+
+    def test_system_prompt_says_infrastructure_failures_are_not_lessons(self):
+        for needle in ("系统/数据", "不是你的决策错误", "不要写关于基础设施、行情时间戳或引擎的经验", "护栏"):
+            self.assertIn(needle, reflect.SYSTEM_PROMPT)
+        engine = self.make()
+        reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertIn("系统/数据", self.reflect_calls()[0]["system"])
+
+
 class SchedulingTests(ReflectBase):
     def loop(self, engine, times, **kw):
         it = iter([times[0]] + list(times))         # run_loop 启动时的对账日志会先取一次时钟

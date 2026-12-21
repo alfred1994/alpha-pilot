@@ -4,6 +4,7 @@
 运行：python tests/test_ai_agent.py
 """
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -15,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent import llm as llm_mod
 from agent import observation, runner
-from agent.engine import AgentEngine, assert_paper_mode
+from agent.engine import AgentEngine, _account_call, assert_paper_mode
 from agent.guardrails import Fees, GuardCtx, evaluate
 from agent.market import board_limits
 from agent.settings import AgentSettings
@@ -467,6 +468,60 @@ class RoundTests(EngineTestBase):
         self.assertEqual(next_day["orders"][0]["status"], "filled", next_day)
         self.assertNotIn("600001", engine.account.positions)
         self.assertEqual(engine.store.plans(), {})
+
+
+class AccountRejectionReasonTests(EngineTestBase):
+    def test_account_rejection_reason_lands_on_order_and_in_next_round_feedback(self):
+        engine = self.engine(self.decision([buy_action()]))
+        with patch("scheduler.market_calendar.get_market_status", return_value="午休"):
+            result = engine.run_round("scheduled", MON, decision_id="d1")
+        self.assertEqual(result["orders"][0]["status"], "failed")
+        order = engine.store.orders_of("d1")[0]
+        self.assertIn("账户引擎拒绝成交：", order["reason"])
+        self.assertIn("非交易时段(午休)，拒绝BUY", order["reason"])
+        self.assertNotIn("见日志", order["reason"])
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON + timedelta(minutes=30),
+                                trigger="x", session="盘中", fees=engine.fees, persist=False)
+        self.assertIn("非交易时段(午休)", observation.render(obs.data))
+
+    def test_exit_plan_failure_records_account_reason(self):
+        engine = self.engine(self.decision([buy_action(stop=9.5)]))
+        engine.run_round("scheduled", MON, decision_id="b1")
+        self.market.set_price("600001", 9.2)
+        with patch("scheduler.market_calendar.get_market_status", return_value="午休"):
+            engine.check_exit_plans(TUE)
+        reason = engine.store.orders_of("exit:2026-12-22:600001:stop_loss")[0]["reason"]
+        self.assertIn("退出计划 stop_loss：账户引擎拒绝成交：非交易时段(午休)", reason)
+
+    def test_last_warning_is_used_trimmed_to_200_chars_single_line(self):
+        account_log = logging.getLogger("execution.account")
+
+        def noisy():
+            account_log.warning("较早的告警")
+            account_log.info("info 不算")
+            account_log.warning("最后一条\n" + "长" * 500)
+
+        trade, why = _account_call(noisy)
+        self.assertIsNone(trade)
+        self.assertTrue(why.startswith("账户引擎拒绝成交：最后一条 长"))
+        self.assertEqual(len(why), len("账户引擎拒绝成交：") + 200)
+
+    def test_falls_back_when_nothing_captured(self):
+        self.assertEqual(_account_call(lambda: None), (None, "账户引擎拒绝成交(见日志)"))
+        self.assertEqual(_account_call(lambda: {"shares": 100})[0], {"shares": 100})
+
+    def test_handler_removed_after_call_even_on_exception(self):
+        account_log = logging.getLogger("execution.account")
+        before = list(account_log.handlers)
+        _account_call(lambda: account_log.warning("x"))
+        self.assertEqual(account_log.handlers, before)
+
+        def boom():
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            _account_call(boom)
+        self.assertEqual(account_log.handlers, before)
 
 
 class AddOnAccountTests(EngineTestBase):

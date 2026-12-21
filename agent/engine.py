@@ -21,6 +21,30 @@ from execution.paper_account import PaperAccount
 logger = logging.getLogger("agent.engine")
 
 
+class _AccountWarnings(logging.Handler):
+    """收集账户引擎在一次 buy/sell 调用内发出的 WARNING+ 日志（共享 PaperAccount 只写日志、不返回拒绝原因）。"""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def _account_call(fn, *args, **kwargs):
+    """调用 account.buy/sell，返回 (成交|None, 拒绝原因)；原因取该次调用最后一条账户层告警，无则回退到“见日志”。
+    不改动共享 PaperAccount 的行为；处理器无论成败都会摘除。单线程，不加锁。"""
+    handler, account_log = _AccountWarnings(), logging.getLogger("execution.account")
+    account_log.addHandler(handler)
+    try:
+        trade = fn(*args, **kwargs)
+    finally:
+        account_log.removeHandler(handler)
+    why = " ".join(handler.messages[-1].split())[:200] if handler.messages else ""
+    return trade, f"账户引擎拒绝成交：{why}" if why else "账户引擎拒绝成交(见日志)"
+
+
 class AgentPaperAccount(PaperAccount):
     """独立纸面账户；持仓数上限由 AGENT_MAX_POSITIONS 决定，不沿用规则账户的 MAX_POSITIONS。
 
@@ -196,12 +220,13 @@ class AgentEngine:
             return "dry_run"
         tag = f"AI[{decision_id}] {order.side} {order.code}: {order.requested.get('thesis', '')[:60]}"
         if order.side == "buy":
-            trade = account.buy(order.code, order.name, quote["price"], shares=order.shares, reason=tag, trade_date=today,
-                                prices=prices, quote=quote)
+            trade, why = _account_call(account.buy, order.code, order.name, quote["price"], shares=order.shares, reason=tag,
+                                       trade_date=today, prices=prices, quote=quote)
         else:
-            trade = account.sell(order.code, quote["price"], shares=order.shares, reason=tag, trade_date=today, quote=quote)
+            trade, why = _account_call(account.sell, order.code, quote["price"], shares=order.shares, reason=tag, trade_date=today,
+                                       quote=quote)
         if not trade:
-            store.finish_order(decision_id, order.code, order.side, status="failed", reason=(reason + "；账户引擎拒绝成交(见日志)").strip("；"))
+            store.finish_order(decision_id, order.code, order.side, status="failed", reason=f"{why}；{reason}".strip("；"))
             return "failed"
         store.finish_order(decision_id, order.code, order.side, status="filled", shares=trade["shares"], price=trade["price"],
                            amount=trade["amount"], pnl_pct=trade.get("pnl_pct"))
@@ -253,9 +278,10 @@ class AgentEngine:
             if not store.begin_order(decision_id, code, "sell", ts=_stamp(now), name=order_name, requested=dict(plan),
                                      shares=sellable, price=price, reason=f"退出计划 {kind}"):
                 continue
-            trade = account.sell(code, price, shares=sellable, reason=f"AI[{decision_id}] exit-plan {kind}", trade_date=today, quote=q)
+            trade, why = _account_call(account.sell, code, price, shares=sellable, reason=f"AI[{decision_id}] exit-plan {kind}",
+                                       trade_date=today, quote=q)
             if not trade:
-                store.finish_order(decision_id, code, "sell", status="failed", reason=f"退出计划 {kind}：账户引擎拒绝成交")
+                store.finish_order(decision_id, code, "sell", status="failed", reason=f"退出计划 {kind}：{why}")
                 continue
             store.finish_order(decision_id, code, "sell", status="filled", shares=trade["shares"], price=trade["price"],
                                amount=trade["amount"], pnl_pct=trade.get("pnl_pct"))
