@@ -95,7 +95,7 @@ def build_input(engine, trade_date: str, rows: List[dict], playbook: List[dict])
     for o in orders:
         kind = "系统退出" if o["decision_id"].startswith("exit:") else "决策"
         extra = f" 实现盈亏{(o['pnl_pct'] or 0) * 100:+.1f}%" if o["status"] == "filled" and o["side"] == "sell" else ""
-        out.append(f"{o['code']} {o['side']} {o['status']}({kind}) {o['shares'] or '-'}股@{o['price'] or '-'}{extra} {_clean(o['reason'], 60)}")
+        out.append(f"{o['code']} {o['side']} {o['status']}({kind}) {o['shares'] or '-'}股@{'-' if not o['price'] else format(o['price'], '.2f')}{extra} {_clean(o['reason'], 60)}")
 
     out.append("【持仓（账户当前状态）】" + ("空仓" if not account.positions else ""))
     plans = store.plans()

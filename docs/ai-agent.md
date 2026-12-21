@@ -6,7 +6,7 @@
 
 - 只允许 `BROKER_MODE=paper`；其它取值进程直接拒绝启动。没有任何实盘路径。
 - 不改动规则账户的任何行为；看板仍为只读，本阶段没有 Web 改动。
-- Phase 1（本文）：决策、护栏、退出计划、日志。Phase 2（每日自我复盘写入 `agent_playbook`）与 Phase 3（看板排行榜，数据取自 `agent_snapshots`）在此基础上接入，当前未实现。
+- Phase 1：决策、护栏、退出计划、日志。Phase 2：每日收盘复盘并维护经验手册（见「每日复盘」）。Phase 3（看板排行榜，数据取自 `agent_snapshots`）尚未实现。
 
 ## 运行方式
 
@@ -38,7 +38,9 @@
 | `agent_orders` | (decision_id, code, side) 唯一；status(`filled/rejected/failed/dry_run/submitted`)、reason(护栏拒绝/裁剪说明)、requested(模型原始指令)、shares、price、amount、pnl_pct。退出计划订单的 decision_id 为 `exit:日期:代码:stop_loss/take_profit` |
 | `agent_plans` | 每个持仓当前生效的退出计划：stop_loss、take_profit、invalidation、thesis、horizon_days、confidence |
 | `agent_snapshots` | 每日收盘：总资产、现金、仓位、沪深300 收盘、规则账户总资产（读 `data/quant.db`，只读） |
-| `agent_playbook` | Phase 2 预留：id、agent_id、created、text、evidence、falsification、status、expires。Phase 1 恒为空 |
+| `agent_playbook` | 经验手册：id、created、text、evidence、falsification、status(`active/retired/expired`)、expires（日期）。只由每日复盘写入 |
+| `agent_outcomes` | 事后评估：(order_id, horizon∈{1,5,10}) 唯一；ret_pct、hs300_ret_pct、eval_date，买入单的第 10 日行另有 plan_hit(`stop/target/none`)、plan_day |
+| `agent_reflections` | 每日复盘，(agent_id, trade_date) 唯一：status(`done/error/skipped`)、summary、prompt、raw_response、parsed、model、tokens、attempts、error |
 | `agent_events` | 退出计划执行、回撤暂停告警等事件 |
 | `agent_meta` | 运行态：权益峰值、沪深300 起始价、上次触发参考价 |
 
@@ -58,12 +60,69 @@
 7. 【你最近的决策与结果】最近 N 条（`AGENT_RECENT_DECISIONS`，默认 5）及其成交后表现
 8. 【上次决策以来系统按你的退出计划自动执行的卖出】
 9. 【上一轮护栏反馈】被拒绝/裁剪/未成交的指令及原因
-10. 【你自己总结的经验手册】读 `agent_playbook` 的 active 记录（Phase 1 为空，段落不出现）
-11. 【输出格式】
+10. 【你自己总结的经验手册】读 `agent_playbook` 的 active 且未过期的记录（最多 10 条，含证伪条件；为空则段落不出现）
+11. 【你最近一次收盘复盘】上一个 `done` 复盘（日期早于今天）的 summary，截断到 300 字；没有则不出现
+12. 【输出格式】
 
 外部文本：提示词里**不放任何新闻原文**，新闻只以本地 Laya 评分的利好/中性/利空计数出现；因此没有自由文本注入面。模型自己此前写下的 thesis/invalidation 会回填到下一轮，但已去除控制字符并截断。
 
 真实服务器 dry-run 的规模：提示词约 6,000-6,500 字符（约 4,300-4,600 输入 token），DeepSeek 单次响应约 10 秒、输出约 1,000-2,200 token（含推理）。
+
+## 每日复盘（Phase 2）
+
+目标：让它每天根据自己的真实结果总结经验教训，明天的决策读到**有证据、可证伪**的经验。经验只是提示词里的建议文本，**不会改变任何护栏数值或代码强制的规则**（护栏函数从不读取手册）。
+
+**时间与幂等**：长驻循环在交易日 15:30 之后（收盘快照已写）自动复盘一次；结果写入 `agent_reflections(agent_id, trade_date)`，已有 `done/skipped` 就不再执行，重启不重复、非交易日不跑。
+失败（无响应/非法 JSON/异常）记一条 `error` 行，手册**原样不动**；15 分钟冷却后自动重试，最多 3 次，之后只能手动补跑。当日没有真实决策、没有持仓、也没有新成熟评估时记 `skipped`，不调模型。
+
+**第一步，事后评估（确定性，不调模型，`agent/outcomes.py`）**：对已成交的买入/卖出，取成交当日收盘（等比复权，来自 `data/adjusted_daily.db`）为起点，计算第 1/5/10 个后续交易日的涨跌，以及沪深300 同期涨跌（腾讯指数日线，`data/benchmark.py`）。
+卖出单的数值是卖出之后该股的涨跌：负 = 避开下跌，正 = 卖飞。买入单的第 10 日行还会用不复权收盘价检查自己写下的止损/止盈有没有被走到（收盘口径的近似，盘中触及不算）。
+每个 (订单, 周期) 数据齐全（该股与沪深300 在两个日期都有收盘）时才写入一次，之后不再重算；数据暂缺就推迟，不写空值。只回看近 60 天的成交。已卖出汇总（实现盈亏、持有天数、退出原因 `stop_loss/take_profit/model_sell`）直接由 `agent_orders` 派生，不单独存表。
+
+**第二步，一次模型调用（`agent/reflect.py`）**。输入全部由系统生成：
+1. 【账户表现】AI 账户 / 规则账户 / 沪深300 的当日涨跌与自首个快照日起的累计（取自 `agent_snapshots`），以及 AI 账户相对起始资金的累计
+2. 【今日决策】每轮的市场判断、动作与理由（≤12 轮）
+3. 【今日订单与护栏反馈】成交/拒绝/失败及原因（含系统退出，≤30 条）
+4. 【持仓（账户当前状态）】浮盈、持有天数与自己的退出计划
+5. 【近 30 日已卖出】实现盈亏、持有天数、退出原因
+6. 【新成熟的事后评估】上次成功复盘以来新成熟的评估（≤40 条，各一次，不重复喂）
+7. 【现有经验手册】每条带编号、建立日期、到期日、证据和证伪条件，要求模型逐条对照今日证据判断 keep/retire/revise
+8. 【输出格式】
+
+输出 JSON：`{summary, lessons_new:[{text, evidence, falsification, expires_days}], playbook_updates:[{id, action, reason, text?}]}`。
+
+**严格校验（不满足就丢弃，写入 `parsed.dropped`）**：
+- `summary` 必须存在，否则整次复盘视为失败；各字段有长度上限（经验 120 字、证据 300 字、证伪 120 字、小结 400 字）。
+- 每天最多 3 条新经验；必须有证伪条件（≥6 字）；**证据必须引用输入里真实出现的 6 位代码或 YYYY-MM-DD 日期（引用的全部都必须真实存在）并含具体数字**，否则丢弃；与现有经验重复的丢弃。
+- `expires_days` 限制在 5-60，缺省 20；到期日按 `ceil(天数×7/5)` 个日历日估算（不查交易日历，避免复盘依赖网络）。
+- 更新只接受现有 active 经验的 id，每个 id 只处理第一条；retire/revise 必须有 reason，revise 必须有 text；未被判断的经验按保留处理，并记在 `parsed.unjudged`。revise 会把 reason 追加进 evidence。
+- 手册最多 10 条：超出时淘汰**最旧**的老经验（本次新增的不淘汰）；已过期的在复盘事务里标记 `expired`。
+- 手册变更与复盘行在**同一个 SQLite 事务**里提交，写入失败整体回滚。
+
+**回灌**：次日交易提示词里出现 active 经验与最近一次复盘 summary（见「提示词结构」10-11）。
+
+### 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `python main.py --ai-agent-reflect [--date YYYY-MM-DD]` | 复盘指定交易日（默认今天），可用来补跑。已有 `done/skipped` 的日期不会重复执行 |
+| `python main.py --ai-agent-reflect-dry-run [--date …]` | 打印完整提示词与解析结果（含被丢弃的条目），**不写任何东西**（评估、手册、复盘行都不写） |
+
+补跑历史日期时，评估只使用该日之前的行情，但【持仓】段是账户**当前**状态，所以只建议补最近的日期。
+
+### 查看、关闭、清空、回滚
+
+```bash
+sqlite3 data/ai_agent.db "select id,created,expires,status,text,falsification from agent_playbook order by id desc limit 20;"
+sqlite3 data/ai_agent.db "select trade_date,status,attempts,prompt_tokens,completion_tokens,summary,error from agent_reflections order by trade_date desc limit 10;"
+sqlite3 data/ai_agent.db "select trade_date,code,side,horizon,round(ret_pct,2),round(hs300_ret_pct,2),plan_hit from agent_outcomes order by eval_date desc limit 20;"
+```
+
+- **关闭自动复盘**：`.env` 里设 `AGENT_REFLECT=0` 并重启服务；手册里已有的经验仍会进提示词。
+- **让某条经验不再生效**：`update agent_playbook set status='retired' where id=…;`
+- **清空手册**（回到 Phase 1 行为）：`update agent_playbook set status='retired' where status='active';`，并按需 `delete from agent_reflections;`（或只删最近一条，让该日可以重新复盘）。无需改代码。
+- **重做某天的复盘**：先把该日涉及的手册变更手工 retire，再 `delete from agent_reflections where trade_date='YYYY-MM-DD';`，然后 `--ai-agent-reflect --date …`。
+- **代码回滚**：回退到本阶段之前的提交即可；新增的三张表无外键、无人读取，留在库里无害（`DROP TABLE agent_outcomes, agent_reflections;` 可选）。回退后 Phase 1 的提示词只读 `agent_playbook`，行为与之前一致。
 
 ## 模型输出 JSON
 
@@ -171,7 +230,10 @@ sqlite3 data/ai_agent.db "select * from agent_snapshots order by date desc limit
 
 ```bash
 python tests/test_ai_agent.py
+python tests/test_ai_agent_reflect.py
 ```
+
+`tests/test_ai_agent_reflect.py`（Phase 2：事后评估数学与幂等、复盘校验/上限/淘汰/过期、失败不动手册、调度只跑一次、回灌）同样离线。
 
 全部离线（假行情、假模型输出，成交走临时目录里的真实 `PaperAccount`）：解析（合法/畸形/恶意文本）、每条护栏、退出计划（含 T+1、跌停、失败重试）、幂等与重启对账、dry-run 不成交、模型不能指定价格、非 paper 拒绝启动、定时/防抖/事件触发、生成器的单元内容。
 
