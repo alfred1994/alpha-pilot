@@ -1,0 +1,110 @@
+"""AI 交易员配置：全部来自环境变量，默认值即护栏默认值。"""
+import math
+import os
+from dataclasses import dataclass
+from typing import Mapping, Tuple
+
+DEFAULT_AGENT_ID = "deepseek-flash"
+DEFAULT_SCHEDULE = "09:35,10:05,10:35,11:05,13:05,13:35,14:05,14:35"
+
+
+def _float(env: Mapping, key: str, default: float) -> float:
+    try:
+        value = float(env.get(key, default))
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} 必须是数字: {env.get(key)!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{key} 必须是有限数值")
+    return value
+
+
+def _int(env: Mapping, key: str, default: int) -> int:
+    return int(_float(env, key, default))
+
+
+@dataclass(frozen=True)
+class AgentSettings:
+    agent_id: str = DEFAULT_AGENT_ID
+    db_path: str = ""
+    state_dir: str = ""            # 账户 JSON 备份 / 风控状态 / 单实例锁，与规则账户目录隔离
+    initial_cash: float = 100_000.0
+    model: str = ""
+    enabled: bool = False
+    # 护栏（只拒绝或裁剪，不替模型做决定）
+    max_weight: float = 0.20       # 单票占总资产上限
+    max_exposure: float = 1.00     # 总持仓市值占总资产上限
+    max_industry: float = 0.40     # 单行业占总资产上限
+    max_positions: int = 10
+    min_amount: float = 1e8        # 20 日均成交额下限（元）
+    min_order_value: float = 5_000.0
+    max_buys_per_day: int = 6
+    max_turnover: float = 0.60     # 当日累计买入额 / 总资产
+    daily_loss_halt: float = 0.03  # 当日亏损达此比例后禁止新买
+    drawdown_pause: float = 0.15   # 距峰值回撤达此比例后暂停新买
+    max_quote_age_seconds: int = 300
+    # 节奏
+    schedule: Tuple[str, ...] = tuple(DEFAULT_SCHEDULE.split(","))
+    slot_grace_minutes: int = 20
+    exit_check_seconds: int = 60
+    debounce_minutes: int = 10
+    trigger_index_pct: float = 1.0
+    trigger_holding_pct: float = 4.0
+    # 观察与模型
+    candidate_cap: int = 40
+    recent_decisions: int = 5
+    llm_timeout: int = 120
+    llm_max_tokens: int = 4000
+
+    @classmethod
+    def from_env(cls, env: Mapping = None) -> "AgentSettings":
+        env = os.environ if env is None else env
+        from config import DATA_DIR
+        db_path = env.get("AGENT_DB") or os.path.join(DATA_DIR, "ai_agent.db")
+        model = env.get("AGENT_LLM_MODEL") or env.get("DEEPSEEK_MODEL") or "deepseek-v4-flash"
+        schedule = tuple(s.strip() for s in env.get("AGENT_SCHEDULE", DEFAULT_SCHEDULE).split(",") if s.strip())
+        settings = cls(
+            agent_id=env.get("AGENT_ID", DEFAULT_AGENT_ID).strip() or DEFAULT_AGENT_ID,
+            db_path=os.path.abspath(db_path),
+            state_dir=os.path.abspath(env.get("AGENT_STATE_DIR") or os.path.splitext(db_path)[0] + "_state"),
+            initial_cash=_float(env, "AGENT_INITIAL_CASH", 100_000),
+            model=model,
+            enabled=str(env.get("AGENT_ENABLED", "0")).strip().lower() in ("1", "true", "yes", "on"),
+            max_weight=_float(env, "AGENT_MAX_WEIGHT", 0.20),
+            max_exposure=_float(env, "AGENT_MAX_EXPOSURE", 1.00),
+            max_industry=_float(env, "AGENT_MAX_INDUSTRY", 0.40),
+            max_positions=_int(env, "AGENT_MAX_POSITIONS", 10),
+            min_amount=_float(env, "AGENT_MIN_AMOUNT", 1e8),
+            min_order_value=_float(env, "AGENT_MIN_ORDER_VALUE", 5_000),
+            max_buys_per_day=_int(env, "AGENT_MAX_BUYS_PER_DAY", 6),
+            max_turnover=_float(env, "AGENT_MAX_TURNOVER", 0.60),
+            daily_loss_halt=_float(env, "AGENT_DAILY_LOSS_HALT", 0.03),
+            drawdown_pause=_float(env, "AGENT_DRAWDOWN_PAUSE", 0.15),
+            max_quote_age_seconds=_int(env, "AGENT_MAX_QUOTE_AGE", 300),
+            schedule=schedule,
+            slot_grace_minutes=_int(env, "AGENT_SLOT_GRACE_MIN", 20),
+            exit_check_seconds=_int(env, "AGENT_EXIT_CHECK_SECONDS", 60),
+            debounce_minutes=_int(env, "AGENT_DEBOUNCE_MIN", 10),
+            trigger_index_pct=_float(env, "AGENT_TRIGGER_INDEX_PCT", 1.0),
+            trigger_holding_pct=_float(env, "AGENT_TRIGGER_HOLDING_PCT", 4.0),
+            candidate_cap=_int(env, "AGENT_CANDIDATE_CAP", 40),
+            recent_decisions=_int(env, "AGENT_RECENT_DECISIONS", 5),
+            llm_timeout=_int(env, "AGENT_LLM_TIMEOUT", 120),
+            llm_max_tokens=_int(env, "AGENT_LLM_MAX_TOKENS", 4000),
+        )
+        settings.validate()
+        return settings
+
+    def validate(self):
+        from config import MAX_SINGLE_PCT
+        if not 0 < self.max_weight <= MAX_SINGLE_PCT:
+            # 纸面账户引擎对单票硬限 MAX_SINGLE_PCT，护栏不得宣称更宽的上限
+            raise ValueError(f"AGENT_MAX_WEIGHT 必须在 (0, {MAX_SINGLE_PCT}] 内")
+        for name in ("max_exposure", "max_industry", "max_turnover"):
+            if not 0 < getattr(self, name) <= 1.5:
+                raise ValueError(f"{name} 超出合理范围")
+        if self.initial_cash <= 0 or self.max_positions < 1 or not self.schedule:
+            raise ValueError("AGENT_INITIAL_CASH / AGENT_MAX_POSITIONS / AGENT_SCHEDULE 非法")
+        for slot in self.schedule:
+            hh, mm = slot.split(":")
+            if not (0 <= int(hh) < 24 and 0 <= int(mm) < 60):
+                raise ValueError(f"AGENT_SCHEDULE 时间非法: {slot}")
