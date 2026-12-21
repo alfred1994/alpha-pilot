@@ -1,7 +1,7 @@
 """观察构建：模型看到的一切事实都由系统计算，模型从不提供数据。
 
 build() 产出可 JSON 化的 data（写入决策日志、供 Phase 2 复盘回放）；render() 把它渲染成提示词。
-外部文本（新闻情绪示例）只经过 _untrusted_context 包裹后出现在单独段落。
+不向模型提供任何新闻原文：新闻只以本地 Laya 评分的利好/中性/利空计数出现，外部自由文本（标题、帖子）一概不进提示词。
 """
 import hashlib
 import json
@@ -10,7 +10,6 @@ from typing import Dict, List
 
 from agent.guardrails import is_st
 from agent.settings import AgentSettings
-from strategy.llm_trader import _untrusted_context
 
 LIMIT_EPS = 0.005
 MOVERS_UP, MOVERS_DOWN = 8, 4
@@ -233,7 +232,4 @@ def render(data: dict) -> str:
     if data["playbook"]:
         lines.append("【你自己总结的经验手册（仅供参考，须结合当前行情独立判断，随时可被证伪）】")
         lines.extend(f"- {p['text']}（证伪条件: {p['falsification'] or '无'}）" for p in data["playbook"])
-    news = [f"{c['code']}:{c['news']}" for c in data["candidates"] if c.get("news")]
-    if news:
-        lines.append("【个股新闻情绪计数（来自本地文本情绪评分，不含原文）】" + _untrusted_context("；".join(news), 600))
     return "\n".join(lines)
