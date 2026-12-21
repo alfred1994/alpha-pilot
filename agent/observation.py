@@ -198,7 +198,7 @@ def render(data: dict) -> str:
     lines = [f"【时间】{data['time']} {data['weekday']} 时段:{data['session']} 触发:{data['trigger']}"]
     lines.append(f"""【规则与护栏】A股纸面账户。T+1：当日买入的股票当日不可卖；涨停价不能买、跌停价不能卖；买卖按100股整手（卖出可清零股）；
 成交价=系统行情价±滑点{lim['slippage_rate']:.2%}；佣金{lim['commission_rate']:.2%}(最低{lim['min_commission']:.0f}元)，卖出另收印花税{lim['stamp_tax_rate']:.2%}。
-只能交易沪深主板与创业板普通股，不能买ST；不支持对已持仓标的加仓（需先卖出再买）。
+只能交易沪深主板与创业板普通股，不能买ST；可对已持仓标的加仓：target_weight 是加仓后该标的占总资产的目标比例（系统只补差额），加仓部分当日同样T+1锁定，原有部分不受影响。
 护栏(超限会被拒绝或裁剪，并在下轮告知原因)：单票≤{lim['max_weight']:.0%}总资产；总仓位≤{lim['max_exposure']:.0%}；单行业≤{lim['max_industry']:.0%}；
 持仓≤{lim['max_positions']}只；20日均成交额≥{lim['min_amount_yi']:.1f}亿；单笔≥{lim['min_order_value']:.0f}元；每日新开仓≤{lim['max_buys_per_day']}次；
 当日买入额≤{lim['max_turnover']:.0%}总资产；当日亏损≥{lim['daily_loss_halt']:.0%}禁止新买；距峰值回撤≥{lim['drawdown_pause']:.0%}暂停新买(均可卖出)。""")

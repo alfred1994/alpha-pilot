@@ -22,11 +22,54 @@ logger = logging.getLogger("agent.engine")
 
 
 class AgentPaperAccount(PaperAccount):
-    """独立纸面账户；持仓数上限由 AGENT_MAX_POSITIONS 决定，不沿用规则账户的 MAX_POSITIONS。"""
+    """独立纸面账户；持仓数上限由 AGENT_MAX_POSITIONS 决定，不沿用规则账户的 MAX_POSITIONS。
+
+    在本账户内支持对已持仓标的加仓（共享的 PaperAccount.buy 对已持仓直接拒绝，规则账户行为不变）：
+    先让父类把这次买入当作新开仓撮合，持久化前（_persist_trade）再合并进原持仓，所以成交、现金、持久化仍是
+    父类的同一事务。合并后按股数加权成本；加仓当日的新增股数记入 t1_lock，当日不可卖，原有股数不受影响。
+    单票占比上限由护栏按加仓后占比强制。
+    """
     max_positions = 10
+    _adding = None   # 加仓进行中：{"code", "old"（原持仓副本）}
 
     def can_buy(self) -> bool:
-        return self.position_count < self.max_positions
+        return self._adding is not None or self.position_count < self.max_positions
+
+    def has_position(self, code: str) -> bool:
+        return False if self._adding and self._adding["code"] == code else super().has_position(code)
+
+    def buy(self, code: str, name: str, price: float, **kwargs):
+        old = self.positions.get(code)
+        if old is None:
+            return super().buy(code, name, price, **kwargs)
+        self._adding = {"code": code, "old": dict(old)}
+        try:
+            trade = super().buy(code, name, price, **kwargs)
+        finally:
+            self._adding = None
+        if trade is None:
+            self.positions[code] = old    # 父类持久化失败回滚时会 pop 该代码，这里恢复原持仓
+        return trade
+
+    def _persist_trade(self, trade: dict):
+        add = self._adding
+        if add and trade["action"] == "BUY":
+            code, old, new = add["code"], add["old"], self.positions[add["code"]]
+            shares = old["shares"] + new["shares"]
+            lock = old.get("t1_lock") or {}
+            self.positions[code] = {
+                **old, "shares": shares, "cost": old["cost"] + new["cost"],
+                "buy_price": (old["buy_price"] * old["shares"] + new["buy_price"] * new["shares"]) / shares,
+                "current_price": new["current_price"], "price_updated_at": new["price_updated_at"],
+                "highest_price": max(old.get("highest_price", 0), new["highest_price"]),
+                "t1_lock": {"date": new["buy_date"], "shares": new["shares"] + (lock["shares"] if lock.get("date") == new["buy_date"] else 0)}}
+        super()._persist_trade(trade)
+
+    def get_sellable_shares(self, code: str, trade_date: str = None) -> int:
+        sellable = super().get_sellable_shares(code, trade_date=trade_date)
+        lock = (self.positions.get(code) or {}).get("t1_lock")
+        day = self._normalize_trade_date(trade_date)
+        return max(0, sellable - int(lock["shares"])) if sellable and lock and day and day <= lock["date"] else sellable
 
 
 def assert_paper_mode(env: Dict = None):

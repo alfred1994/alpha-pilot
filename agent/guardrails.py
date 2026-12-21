@@ -239,9 +239,8 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
         return reject(f"20日均成交额{avg_amount / 1e8:.2f}亿低于流动性下限{limits.min_amount / 1e8:.2f}亿")
     if code in sold_codes:
         return reject("同一轮已对该标的下达卖出，不允许同轮再买（防反复换手）")
-    if code in ctx.holdings:
-        return reject("已持有该标的；纸面引擎不支持加仓，如需调整请先卖出")
-    if budget["positions"] >= limits.max_positions:
+    held = ctx.holdings.get(code)      # 加仓：target_weight 是加仓后的目标占比，只补差额，单票上限按加仓后占比计
+    if not held and budget["positions"] >= limits.max_positions:
         return reject(f"持仓数已达上限{limits.max_positions}只")
     if budget["buys"] >= limits.max_buys_per_day:
         return reject(f"今日新开仓次数已达上限{limits.max_buys_per_day}")
@@ -251,7 +250,10 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
 
     total = ctx.total_assets
     fees = ctx.fees
-    value = weight * total
+    existing = float(held["shares"]) * float(held["price"]) if held else 0.0
+    value = weight * total - existing
+    if held and value <= 0:
+        return reject(f"已持有该标的，目标权重{weight:.0%}不高于现有占比{existing / total:.1%}，无需加仓")
     notes: List[str] = []
 
     def clip(cap: float, why: str):
@@ -260,7 +262,7 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
             notes.append(f"{why}，目标金额{value:,.0f}→{max(cap, 0):,.0f}")
             value = max(cap, 0.0)
 
-    clip(limits.max_weight * total, f"单票上限{limits.max_weight:.0%}")
+    clip(limits.max_weight * total - existing, f"单票上限{limits.max_weight:.0%}" + ("（含已持仓）" if held else ""))
     industry = info.get("industry")
     if industry:
         clip(limits.max_industry * total - budget["industry"].get(industry, 0.0), f"行业[{industry}]上限{limits.max_industry:.0%}")
@@ -272,7 +274,7 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
     shares = int(value / unit_price / LOT) * LOT
     order_value = shares * unit_price
     if shares < LOT or order_value < limits.min_order_value:
-        detail = "；".join(notes) if notes else f"目标金额{weight * total:,.0f}"
+        detail = "；".join(notes) if notes else f"目标金额{value:,.0f}"
         return reject(f"可下单金额{order_value:,.0f}低于最小下单额{limits.min_order_value:,.0f}（{detail}）")
 
     plan = plan_of(action, price, notes)
@@ -281,7 +283,7 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
     budget["market_value"] += order_value
     budget["buy_amount"] += order_value
     budget["buys"] += 1
-    budget["positions"] += 1
+    budget["positions"] += 0 if held else 1
     if industry:
         budget["industry"][industry] = budget["industry"].get(industry, 0.0) + order_value
     result.orders.append(Order(code, name, "buy", shares, price, notes, action, plan))

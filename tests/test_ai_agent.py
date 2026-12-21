@@ -147,6 +147,11 @@ def make_ctx(**overrides):
     return GuardCtx(**base)
 
 
+def held_ctx(shares, **overrides):
+    holdings = {"600001": {"shares": shares, "sellable": shares, "price": 10.0, "industry": "银行"}}
+    return make_ctx(holdings=holdings, cash=100000.0 - shares * 10.0, **overrides)
+
+
 class GuardrailTests(unittest.TestCase):
     def setUp(self):
         self.limits = AgentSettings.from_env({"AGENT_DB": os.path.join(tempfile.gettempdir(), "x.db")})
@@ -250,10 +255,33 @@ class GuardrailTests(unittest.TestCase):
         result = evaluate([buy_action(), buy_action()], make_ctx(), self.limits)
         self.assertEqual((len(result.orders), len(result.rejections)), (1, 1))
         held = {"600001": {"shares": 1000, "sellable": 1000, "price": 10.0, "industry": ""}}
-        self.assertIn("已持有", self.only_reason(self.run_buy(make_ctx(holdings=held))))
+        self.assertIn("最小下单额", self.only_reason(self.run_buy(make_ctx(holdings=held))))       # 加仓只补差额：10% → 15% 才 5000 元
         result = evaluate([{"code": "600001", "action": "sell"}, buy_action()], make_ctx(holdings=held), self.limits)
         self.assertEqual([o.side for o in result.orders], ["sell"])
         self.assertIn("同一轮", result.rejections[0].reason)
+
+    def test_adds_only_the_difference(self):
+        order = self.run_buy(held_ctx(1000), weight=0.18).orders[0]          # 现有 10%，目标 18%
+        self.assertAlmostEqual(order.shares * 10, 8000, delta=1100)         # 向下取整到整手
+
+    def test_post_add_weight_never_exceeds_single_name_cap(self):
+        order = self.run_buy(held_ctx(1400), weight=0.50).orders[0]          # 现有 14%，上限 20% → 最多再补 6%
+        self.assertLessEqual((1400 + order.shares) * 10, 20000 + 1)
+        self.assertTrue(any("单票上限" in n and "含已持仓" in n for n in order.notes))
+
+    def test_already_at_or_above_target_or_cap_is_rejected(self):
+        self.assertIn("已持有", self.only_reason(self.run_buy(held_ctx(2000), weight=0.15)))
+        self.assertIn("最小下单额", self.only_reason(self.run_buy(held_ctx(2000), weight=0.50)))   # 已在 20% 上限，无可补
+
+    def test_add_on_does_not_use_a_position_slot_but_new_names_still_capped(self):
+        full = {f"60010{i}": {"shares": 100, "sellable": 100, "price": 10.0, "industry": ""} for i in range(1, 10)}
+        full["600001"] = {"shares": 1000, "sellable": 1000, "price": 10.0, "industry": "银行"}
+        ctx = make_ctx(holdings=full, cash=80000.0)
+        self.assertEqual(len(evaluate([buy_action("600001", weight=0.18)], ctx, self.limits).orders), 1)     # 第 10 只已持仓，可加
+        self.assertIn("持仓数", self.only_reason(evaluate([buy_action("600002")], ctx, self.limits)))
+
+    def test_add_on_counts_toward_daily_buy_limit(self):
+        self.assertIn("次数", self.only_reason(self.run_buy(held_ctx(1000, buys_today=6), weight=0.18)))
 
     def test_bad_weight_and_plan_direction(self):
         for weight in (None, 0, -0.1, 1.5):
@@ -269,6 +297,11 @@ class GuardrailTests(unittest.TestCase):
         result = evaluate(actions, make_ctx(holdings=held), self.limits)
         self.assertEqual(list(result.plan_updates), ["600001"])
         self.assertEqual(result.orders, [])
+
+
+def held_ctx(shares, **overrides):
+    holdings = {"600001": {"shares": shares, "sellable": shares, "price": 10.0, "industry": "银行"}}
+    return make_ctx(holdings=holdings, cash=100000.0 - shares * 10.0, **overrides)
 
 
 class PaperModeTests(unittest.TestCase):
@@ -351,10 +384,10 @@ class RoundTests(EngineTestBase):
         again = AgentEngine(self.settings, market=self.market, llm=fake_llm(self.decision([buy_action()])))
         self.assertEqual(again.run_round("scheduled", MON, decision_id="slot-1")["status"], "skipped")
         self.assertEqual(len(again.account.trades), 1)
-        # 同一标的换一个 decision_id 再买：被“已持有”拒绝，不会翻倍
+        # 同一标的换一个 decision_id 再买同样的目标权重：只补差额，差额不足最小下单额被拒，不会翻倍
         result = again.run_round("event", MON + timedelta(minutes=30), decision_id="slot-2")
         self.assertEqual(len(result["orders"]), 0)
-        self.assertIn("已持有", result["rejections"][0]["reason"])
+        self.assertIn("最小下单额", result["rejections"][0]["reason"])
         self.assertEqual(len(again.account.trades), 1)
 
     def test_parse_failure_and_llm_timeout_trade_nothing(self):
@@ -434,6 +467,80 @@ class RoundTests(EngineTestBase):
         self.assertEqual(next_day["orders"][0]["status"], "filled", next_day)
         self.assertNotIn("600001", engine.account.positions)
         self.assertEqual(engine.store.plans(), {})
+
+
+class AddOnAccountTests(EngineTestBase):
+    def bought(self, weight=0.10):
+        engine = self.engine(self.decision([buy_action(weight=weight)]))
+        engine.run_round("scheduled", MON, decision_id="b1")
+        return engine
+
+    def add(self, engine, now, weight, decision_id, **extra):
+        engine.llm = fake_llm(self.decision([buy_action(weight=weight, **extra)]))
+        return engine.run_round("scheduled", now, decision_id=decision_id)
+
+    def test_add_on_merges_position_and_keeps_old_lot_sellable(self):
+        engine = self.bought()
+        first = dict(engine.account.positions["600001"])
+        result = self.add(engine, TUE, 0.18, "a1", stop=9.4, target=13.0)
+        self.assertEqual(result["orders"][0]["status"], "filled", result)
+        pos = engine.account.positions["600001"]
+        added = result["orders"][0]["shares"]
+        self.assertEqual(pos["shares"], first["shares"] + added)
+        self.assertEqual(pos["buy_date"], "2026-12-21")                                   # 最早买入日保留
+        self.assertEqual(pos["t1_lock"], {"date": "2026-12-22", "shares": added})
+        self.assertEqual(engine.account.get_sellable_shares("600001", trade_date="2026-12-22"), first["shares"])
+        self.assertEqual(engine.account.get_sellable_shares("600001", trade_date="2026-12-23"), pos["shares"])
+        self.assertLessEqual(pos["shares"] * 10.005 / engine.account.total_assets({"600001": 10.0}), 0.2 + 1e-6)
+        self.assertEqual(engine.store.plans()["600001"]["stop_loss"], 9.4)                # 计划被新指令更新
+        self.assertEqual(len(engine.account.trades), 2)
+
+    def test_state_survives_reload_and_average_cost_is_weighted(self):
+        engine = self.bought()
+        self.market.set_price("600001", 10.5)
+        self.add(engine, TUE, 0.18, "a1", stop=10.0, target=14.0)
+        pos = engine.account.positions["600001"]
+        old_shares = pos["shares"] - engine.store.orders_of("a1")[0]["shares"]
+        expected = (10.005 * old_shares + 10.50525 * (pos["shares"] - old_shares)) / pos["shares"]
+        self.assertAlmostEqual(pos["buy_price"], expected, places=3)
+        reloaded = AgentEngine(self.settings, market=self.market, llm=fake_llm({})).account
+        self.assertEqual(reloaded.positions["600001"]["shares"], pos["shares"])
+        self.assertEqual(reloaded.positions["600001"]["t1_lock"], pos["t1_lock"])
+        self.assertEqual(reloaded.get_sellable_shares("600001", trade_date="2026-12-22"), old_shares)
+
+    def test_two_adds_same_day_lock_both_and_exit_plan_only_sells_unlocked_lot(self):
+        engine = self.bought()
+        original = engine.account.positions["600001"]["shares"]
+        self.add(engine, TUE, 0.14, "a1")
+        self.add(engine, TUE + timedelta(minutes=30), 0.18, "a2")
+        pos = dict(engine.account.positions["600001"])
+        self.assertEqual(pos["t1_lock"]["shares"], pos["shares"] - original)
+        engine.store.upsert_plan("600001", {"stop_loss_price": 9.5}, "a2", "t")
+        self.market.set_price("600001", 9.2)                                              # 触发止损(9.5)但未跌停：只能卖原有那一手
+        events = engine.check_exit_plans(TUE + timedelta(minutes=60))
+        self.assertEqual(events[0]["shares"], original)
+        self.assertEqual(engine.account.positions["600001"]["shares"], pos["shares"] - original)
+        self.assertIn("600001", engine.store.plans())                                    # 仍有持仓，计划保留
+
+    def test_failed_add_leaves_position_and_cash_untouched(self):
+        from execution.paper_account import PaperAccount
+        engine = self.bought()
+        before, cash = dict(engine.account.positions["600001"]), engine.account.cash
+        with patch.object(PaperAccount, "_persist_trade", side_effect=RuntimeError("disk full")):
+            result = self.add(engine, TUE, 0.18, "a1")
+        self.assertEqual(result["orders"][0]["status"], "failed")
+        self.assertEqual(engine.account.positions["600001"], before)
+        self.assertEqual(engine.account.cash, cash)
+        self.assertEqual(len(engine.account.trades), 1)
+
+    def test_shared_paper_account_still_rejects_adding_to_a_held_code(self):
+        from execution.paper_account import PaperAccount
+        account = PaperAccount(filepath=os.path.join(self.tmp.name, "rule.json"), db_path=os.path.join(self.tmp.name, "rule.db"))
+        q = quote("600001")
+        self.assertIsNotNone(account.buy("600001", "甲", 10.0, shares=1000, trade_date="2026-12-21", prices={}, quote=q))
+        self.assertIsNone(account.buy("600001", "甲", 10.0, shares=1000, trade_date="2026-12-22", prices={"600001": 10.0}, quote=q))
+        self.assertEqual(account.positions["600001"]["shares"], 1000)
+        self.assertNotIn("t1_lock", account.positions["600001"])
 
 
 class ExitPlanTests(EngineTestBase):

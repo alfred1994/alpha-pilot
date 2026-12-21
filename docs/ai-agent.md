@@ -166,7 +166,7 @@ sqlite3 data/ai_agent.db "select trade_date,code,side,horizon,round(ret_pct,2),r
 | 当日亏损熔断 | 当日 ≤ -3% 禁止新买（可卖） | `AGENT_DAILY_LOSS_HALT` | 拒绝买入 |
 | 回撤暂停 | 距峰值 ≥ 15% 暂停新买（可卖），并写 `drawdown_pause` 事件 | `AGENT_DRAWDOWN_PAUSE` | 拒绝买入 |
 | 重复/反复 | 同轮重复指令；同轮先卖后买同一标的 | — | 拒绝 |
-| 已持仓加仓 | 纸面账户引擎不支持加仓（`PaperAccount.buy` 对已持仓直接拒绝） | — | 拒绝，提示先卖出 |
+| 已持仓加仓 | 允许。`target_weight` 是加仓后的目标占比，只补差额；单票上限按**加仓后**占比计；目标不高于现有占比则拒绝；不占用持仓数名额，但计入每日新开仓次数/换手 | — | 裁剪/拒绝 |
 
 被拒绝/裁剪的原因写入 `agent_orders.reason`，下一轮提示词的【上一轮护栏反馈】回喂给模型。
 
@@ -239,7 +239,7 @@ python tests/test_ai_agent_reflect.py
 
 ## 已知限制
 
-- 纸面引擎不支持加仓；模型想加仓只能先卖后买，并受 T+1 限制。
+- 加仓只在 AI 账户内实现（`agent/engine.py: AgentPaperAccount`），共享的 `PaperAccount.buy`（规则账户）仍拒绝对已持仓标的再买。加仓合并为一条持仓、按股数加权成本；加仓当日新增股数记入 `positions[code].t1_lock` 当日不可卖，原有股数不受影响，所以止损仍可卖出原有部分。最早买入日保留，`hold_days` 从首次买入起算。
 - 行业缓存（`data/industry_map.json`）只覆盖持仓与风格池，涨幅榜与场外自选标的行业未知，单行业上限对它们不生效。
 - 广度是 300 只流动性样本的统计，不是全市场。
 - 决策调用期间（≤约 2 分钟）退出计划检查暂停；止损按行情价成交，跳空可能差于止损价。
