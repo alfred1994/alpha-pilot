@@ -10,12 +10,14 @@ import time
 from datetime import datetime, time as dtime, timedelta
 from typing import Callable, Optional
 
+from agent import reflect
 from agent.engine import AgentEngine, assert_paper_mode
 from agent.settings import AgentSettings
 
 logger = logging.getLogger("agent.runner")
 SESSIONS = ((dtime(9, 30), dtime(11, 30)), (dtime(13, 0), dtime(15, 0)))
 CLOSE_SNAPSHOT_AFTER = dtime(15, 5)
+REFLECT_AFTER = dtime(15, 30)
 
 
 def _clock() -> datetime:
@@ -107,8 +109,14 @@ def tick(engine: AgentEngine, now: datetime) -> dict:
 
 
 def after_close(engine: AgentEngine, now: datetime):
-    if _is_trading_day(now) and now.time() >= CLOSE_SNAPSHOT_AFTER and not engine.store.has_snapshot(now.strftime("%Y-%m-%d")):
+    if not _is_trading_day(now):
+        return
+    today = now.strftime("%Y-%m-%d")
+    if now.time() >= CLOSE_SNAPSHOT_AFTER and not engine.store.has_snapshot(today):
         logger.info("收盘快照: %s", engine.close_snapshot(now))
+    if now.time() >= REFLECT_AFTER and reflect.due(engine, now):
+        out = reflect.run_reflection(engine, today, now)
+        logger.info("每日复盘 %s: %s", today, out["status"])
 
 
 def run_loop(settings: AgentSettings, *, engine: AgentEngine = None, clock: Callable = _clock,
@@ -156,3 +164,18 @@ def run_once(settings: AgentSettings, *, dry_run: bool = False, clock: Callable 
     result = engine.run_round("once-dry-run" if dry_run else "once", now, session=session)
     result["dry_run"] = dry_run
     return result
+
+
+def run_reflect_once(settings: AgentSettings, *, trade_date: str = None, dry_run: bool = False, clock: Callable = _clock,
+                     engine_factory=AgentEngine) -> dict:
+    """手动复盘/补跑指定交易日（默认今天）。dry_run 只打印提示词与解析结果，不写任何东西。"""
+    assert_paper_mode()
+    now = clock()
+    trade_date = trade_date or now.strftime("%Y-%m-%d")
+    try:
+        day = datetime.strptime(trade_date, "%Y-%m-%d")
+    except ValueError:
+        return {"status": "error", "error": f"--date 必须是 YYYY-MM-DD: {trade_date!r}"}
+    if not _is_trading_day(day):
+        return {"status": "error", "error": f"{trade_date} 不是交易日"}
+    return reflect.run_reflection(engine_factory(settings, dry_run=dry_run), trade_date, now, dry_run=dry_run)

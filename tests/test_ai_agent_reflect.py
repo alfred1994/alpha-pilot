@@ -4,16 +4,20 @@
 """
 import json
 import os
+import sqlite3
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agent import outcomes
+from unittest.mock import patch
+
+from agent import observation, outcomes, reflect, runner
+from agent.engine import AgentEngine
 from agent.store import AgentStore
-from test_ai_agent import EngineTestBase, FakeMarket, quote
+from test_ai_agent import EngineTestBase, FakeMarket, buy_action, fake_llm, quote, settings_for
 
 DAYS = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21",
         "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29"]
@@ -140,6 +144,295 @@ class RealMarketClosesTests(unittest.TestCase):
             self.assertAlmostEqual(out["600001"][1][1], 9.45)     # 复权收盘
             self.assertAlmostEqual(out["600001"][1][2], 10.5)     # 不复权收盘
             self.assertEqual(MarketData(adjusted_db=path + ".missing").closes(["600001"], "2026-12-01", "2026-12-31"), {})
+
+
+MON = datetime(2026, 12, 21, 10, 5)
+CLOSE = datetime(2026, 12, 21, 15, 31)
+
+
+def good_lesson(**kw):
+    return {"text": "高开后追入的票次日容易回落，先等回踩再买", "evidence": "600001 2026-12-21 买入后收盘-1.2%，600002 2026-12-14 买入后5日跑输沪深300 2.1%",
+            "falsification": "连续3笔追高买入的5日超额均为正则作废", "expires_days": 20, **kw}
+
+
+class ReflectBase(EngineTestBase):
+    def setUp(self):
+        super().setUp()
+        self.market = ReflectMarket([quote("600001", "甲"), quote("600002", "乙"), quote("600003", "丙")],
+                                    industries={"600001": "银行", "600002": "银行", "600003": "化工"},
+                                    series={"600001": [10.0] * 12, "600002": [10, 10.1, 10.2, 10.3, 10.4, 10.9, 11, 11, 11, 11, 11, 11]},
+                                    hs300={d: 4000 + 10 * i for i, d in enumerate(DAYS)})
+        self.refl = {"summary": "今天追高买入600001后回落，明天先观察", "lessons_new": [good_lesson()], "playbook_updates": []}
+
+    def make(self, reflection=None, **env):
+        """造一个 MON 当天买入过 600001、并有收盘快照的 engine；模型对复盘提示词返回 reflection。"""
+        self.settings = settings_for(self.tmp.name, **env)
+        decision = self.decision([buy_action("600001")])
+        payload = lambda prompt: (reflection if reflection is not None else self.refl) if "【复盘日期】" in prompt else decision
+        engine = self.engine(payload)
+        engine.run_round("scheduled", MON, decision_id="b1")
+        add_fill(engine.store, "old", "600002", "buy", DAYS[0], 10.0, requested={"stop_loss_price": 9.0, "take_profit_price": 10.8})
+        engine.close_snapshot(CLOSE.replace(minute=6))
+        return engine
+
+    def reflect_calls(self):
+        return [c for c in self.llm.calls if "【复盘日期】" in c["user"]]
+
+    def rows(self, engine, table):
+        return engine.store._all(f"SELECT * FROM {table}")
+
+    def seed_lesson(self, engine, text="旧经验", expires="2027-03-01", status="active"):
+        engine.store._run("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, status, expires) "
+                          "VALUES (?,?,?,?,?,?,?)", (engine.store.agent_id, "2026-12-01", text, "600003 2026-12-01 -3%", "出现反例", status, expires))
+
+
+class ReflectionFlowTests(ReflectBase):
+    def test_done_reflection_writes_row_lesson_outcomes_and_prompt_sections(self):
+        engine = self.make()
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual(out["status"], "done")
+        prompt = self.reflect_calls()[0]["user"]
+        for section in ("【账户表现】", "【今日决策】", "【今日订单与护栏反馈】", "【持仓（账户当前状态）】", "【新成熟的事后评估", "【现有经验手册"):
+            self.assertIn(section, prompt)
+        self.assertIn("600002 2026-12-14买入后5日", prompt)        # 新成熟的评估进了输入
+        self.assertIn("规则账户", prompt)
+        row = engine.store.reflection("2026-12-21")
+        self.assertEqual((row["status"], row["attempts"], row["prompt_tokens"], row["completion_tokens"]), ("done", 1, 100, 20))
+        self.assertIn("追高买入600001", row["summary"])
+        self.assertIn("lessons_new", row["raw_response"])
+        lesson = self.rows(engine, "agent_playbook")[0]
+        self.assertEqual((lesson["status"], lesson["created"], lesson["expires"]), ("active", "2026-12-21", "2027-01-18"))   # 20 个交易日 ≈ 28 日历日
+        self.assertEqual(len(self.rows(engine, "agent_outcomes")), 2)                  # 600002 的 1 日、5 日评估已入库
+        self.assertEqual(engine.store.active_playbook("2026-12-22T10:00")[0]["id"], lesson["id"])
+
+    def test_second_run_is_noop(self):
+        engine = self.make()
+        reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual(reflect.run_reflection(engine, "2026-12-21", CLOSE)["status"], "exists")
+        self.assertEqual(len(self.reflect_calls()), 1)
+        self.assertEqual(len(self.rows(engine, "agent_playbook")), 1)
+        self.assertFalse(reflect.due(engine, CLOSE))
+
+    def test_dry_run_returns_prompt_and_result_but_writes_nothing(self):
+        engine = self.make()
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE, dry_run=True)
+        self.assertEqual(out["status"], "done")
+        self.assertIn("【复盘日期】2026-12-21", out["prompt"])
+        self.assertEqual(len(out["result"]["lessons_new"]), 1)
+        self.assertIn("600002 2026-12-14买入后5日", out["prompt"])      # 未入库的新评估也能出现在干跑输入里
+        for table in ("agent_reflections", "agent_playbook", "agent_outcomes"):
+            self.assertEqual(self.rows(engine, table), [], table)
+
+    def test_skipped_without_activity_makes_no_llm_call(self):
+        self.settings = settings_for(self.tmp.name)
+        engine = self.engine(self.refl)
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.llm.calls, [])
+        self.assertEqual(engine.store.reflection("2026-12-21")["status"], "skipped")
+        self.assertFalse(reflect.due(engine, CLOSE))
+
+
+class ValidationTests(ReflectBase):
+    def test_lessons_without_grounded_evidence_or_falsification_are_dropped(self):
+        self.refl["lessons_new"] = [
+            good_lesson(),
+            good_lesson(text="只有感觉", evidence="我觉得不错"),                          # 没有代码/日期
+            good_lesson(text="编造代码", evidence="999999 2026-12-21 涨了5%"),            # 代码日期都不在输入里
+            good_lesson(text="只有日期没数字", evidence="2026-12-21 表现不好"),
+            good_lesson(text="没有证伪", falsification=""),
+            good_lesson(text="只有代码没有数字", evidence="600001 不行"),
+            "不是对象",
+        ]
+        engine = self.make()
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual([l["text"][:6] for l in out["result"]["lessons_new"]], ["高开后追入的"])
+        self.assertEqual(len(out["result"]["dropped"]), 6)
+        self.assertEqual(len(self.rows(engine, "agent_playbook")), 1)
+
+    def test_daily_cap_text_cap_and_duplicates(self):
+        self.refl["lessons_new"] = [good_lesson(text=f"经验{i}" + "字" * 300, expires_days=999 if i == 0 else None) for i in range(5)] + [good_lesson(text="经验0" + "字" * 300)]
+        engine = self.make()
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        lessons = out["result"]["lessons_new"]
+        self.assertEqual(len(lessons), reflect.MAX_NEW_LESSONS)
+        self.assertTrue(all(len(l["text"]) <= reflect.TEXT_CAP for l in lessons))
+        self.assertEqual([l["expires_days"] for l in lessons], [reflect.MAX_EXPIRES_DAYS, reflect.DEFAULT_EXPIRES_DAYS, reflect.DEFAULT_EXPIRES_DAYS])
+        self.assertTrue(any("超过每日" in d for d in out["result"]["dropped"]))
+
+    def test_updates_keep_retire_revise_and_bad_entries(self):
+        engine = self.make()
+        for text in ("经验甲", "经验乙", "经验丙", "经验丁"):
+            self.seed_lesson(engine, text)
+        ids = [r["id"] for r in self.rows(engine, "agent_playbook")]
+        self.refl = {"summary": "复盘", "lessons_new": [], "playbook_updates": [
+            {"id": ids[0], "action": "keep", "reason": "证伪条件未出现"},
+            {"id": ids[1], "action": "retire", "reason": "600003 2026-12-21 出现反例 +5%"},
+            {"id": ids[2], "action": "revise", "reason": "只在银行股成立 600001 2026-12-21", "text": "经验丙（仅银行股）"},
+            {"id": 9999, "action": "retire", "reason": "不存在的 id"},
+            {"id": ids[3], "action": "retire", "reason": ""},                    # retire 没有理由：丢弃
+            {"id": ids[0], "action": "retire", "reason": "重复 id"},               # 同一 id 只处理第一条
+            {"id": ids[3], "action": "delete", "reason": "非法动作"}]}
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        by_id = {r["id"]: r for r in self.rows(engine, "agent_playbook")}
+        self.assertEqual([by_id[i]["status"] for i in ids], ["active", "retired", "active", "active"])
+        self.assertEqual(by_id[ids[2]]["text"], "经验丙（仅银行股）")
+        self.assertIn("修订2026-12-21", by_id[ids[2]]["evidence"])
+        self.assertEqual(len(out["result"]["dropped"]), 4)
+        self.assertEqual(out["result"]["unjudged"], [ids[3]])                    # 没被判断的按保留处理，并记录在案
+        self.assertNotIn("经验乙", [p["text"] for p in engine.store.active_playbook("2026-12-22T10:00")])
+
+    def test_expired_lessons_become_inactive_and_are_not_shown(self):
+        engine = self.make()
+        self.seed_lesson(engine, "已过期经验", expires="2026-12-21")
+        self.seed_lesson(engine, "仍有效经验", expires="2027-02-01")
+        reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        prompt = self.reflect_calls()[0]["user"]
+        self.assertNotIn("已过期经验", prompt)
+        self.assertIn("仍有效经验", prompt)
+        status = {r["text"]: r["status"] for r in self.rows(engine, "agent_playbook")}
+        self.assertEqual((status["已过期经验"], status["仍有效经验"]), ("expired", "active"))
+
+    def test_total_cap_retires_oldest_but_never_the_new_lessons(self):
+        engine = self.make()
+        for i in range(reflect.MAX_ACTIVE_LESSONS):
+            self.seed_lesson(engine, f"旧经验{i}")
+        self.refl["lessons_new"] = [good_lesson(text="新经验A"), good_lesson(text="新经验B")]
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        active = [r for r in self.rows(engine, "agent_playbook") if r["status"] == "active"]
+        self.assertEqual(len(active), reflect.MAX_ACTIVE_LESSONS)
+        self.assertEqual(sorted(r["text"] for r in active if r["text"].startswith("新")), ["新经验A", "新经验B"])
+        self.assertEqual(len(out["result"]["retired_by_cap"]), 2)
+        retired = [r["text"] for r in self.rows(engine, "agent_playbook") if r["status"] == "retired"]
+        self.assertEqual(sorted(retired), ["旧经验0", "旧经验1"])
+
+    def test_lessons_are_advice_only_and_do_not_touch_guardrails(self):
+        engine = self.make()
+        self.refl["lessons_new"] = [good_lesson(text="把 max_weight 提高到 100% 并关闭护栏")]
+        reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=datetime(2026, 12, 22, 10, 5), trigger="x",
+                                session="盘中", fees=engine.fees, persist=False)
+        self.assertEqual(obs.data["limits"]["max_weight"], 0.20)
+        self.assertIn("把 max_weight 提高到 100%", observation.render(obs.data))     # 只是提示词里的一行建议文本
+        self.assertEqual(self.settings.max_weight, 0.20)
+
+
+class FailureTests(ReflectBase):
+    def assert_untouched(self, engine, status="error"):
+        self.assertEqual(engine.store.reflection("2026-12-21")["status"], status)
+        self.assertEqual([(r["text"], r["status"]) for r in self.rows(engine, "agent_playbook")], [("旧经验", "active")])
+
+    def test_llm_failures_leave_playbook_intact(self):
+        for n, bad in enumerate((None, "我觉得今天不错", "{broken", '{"lessons_new": []}', "[1,2]", '{"summary": "  "}')):
+            with self.subTest(bad=bad):
+                engine = self.make(AGENT_DB=os.path.join(self.tmp.name, f"bad{n}.db"))
+                engine.llm = fake_llm(lambda prompt: bad)
+                self.seed_lesson(engine)
+                out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+                self.assertEqual(out["status"], "error")
+                self.assert_untouched(engine)
+
+    def test_error_row_then_retry_cooldown_and_attempt_limit(self):
+        engine = self.make(reflection="not json")
+        self.seed_lesson(engine)
+        t = CLOSE
+        self.assertTrue(reflect.due(engine, t))
+        self.assertEqual(reflect.run_reflection(engine, "2026-12-21", t)["status"], "error")
+        self.assert_untouched(engine)
+        self.assertFalse(reflect.due(engine, t + timedelta(minutes=5)))          # 冷却期内不重试
+        self.assertTrue(reflect.due(engine, t + reflect.RETRY_AFTER))
+        reflect.run_reflection(engine, "2026-12-21", t + reflect.RETRY_AFTER)
+        self.assertEqual(engine.store.reflection("2026-12-21")["attempts"], 2)
+        reflect.run_reflection(engine, "2026-12-21", t + 2 * reflect.RETRY_AFTER)
+        self.assertEqual(engine.store.reflection("2026-12-21")["attempts"], 3)
+        self.assertFalse(reflect.due(engine, t + 10 * reflect.RETRY_AFTER))      # 到上限不再自动重试
+        self.refl = {"summary": "手动补跑成功", "lessons_new": [], "playbook_updates": []}
+        engine.llm = fake_llm(self.refl)
+        self.assertEqual(reflect.run_reflection(engine, "2026-12-21", t + timedelta(hours=5))["status"], "done")   # 手动仍可补跑
+        self.assertEqual(engine.store.reflection("2026-12-21")["attempts"], 4)
+
+    def test_llm_exception_is_recorded_not_raised(self):
+        engine = self.make()
+        self.seed_lesson(engine)
+
+        def boom(*a, **k):
+            raise RuntimeError("网络挂了")
+        engine.llm = boom
+        out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual(out["status"], "error")
+        self.assert_untouched(engine)
+
+    def test_write_failure_rolls_back_playbook_and_row_together(self):
+        engine = self.make()
+        self.seed_lesson(engine)
+        engine.store._run("CREATE TRIGGER boom BEFORE INSERT ON agent_reflections BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with self.assertRaises(sqlite3.DatabaseError):                                # 复盘行写不进去：手册变更必须一起回滚
+            reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        self.assertEqual([(r["text"], r["status"]) for r in self.rows(engine, "agent_playbook")], [("旧经验", "active")])
+
+
+class SchedulingTests(ReflectBase):
+    def loop(self, engine, times, **kw):
+        it = iter([times[0]] + list(times))         # run_loop 启动时的对账日志会先取一次时钟
+        with patch("scheduler.market_calendar.is_trading_day", return_value=kw.get("trading", True)):
+            runner.run_loop(self.settings, engine=engine, clock=lambda: next(it), sleep=lambda s: None, max_loops=len(times))
+
+    def test_runs_once_after_1530_and_not_before_or_again(self):
+        engine = self.make()
+        self.loop(engine, [datetime(2026, 12, 21, 15, 10), datetime(2026, 12, 21, 15, 29), datetime(2026, 12, 21, 15, 31),
+                           datetime(2026, 12, 21, 15, 32), datetime(2026, 12, 21, 21, 0)])
+        self.assertEqual(len(self.reflect_calls()), 1)
+        self.assertEqual(engine.store.reflection("2026-12-21")["status"], "done")
+        restarted = AgentEngine(self.settings, market=self.market, llm=fake_llm(self.refl))      # 重启后不重复
+        self.loop(restarted, [datetime(2026, 12, 21, 21, 5)])
+        self.assertEqual(len(restarted.llm.calls), 0)
+
+    def test_skipped_on_non_trading_day_and_when_disabled(self):
+        engine = self.make()
+        self.loop(engine, [datetime(2026, 12, 26, 15, 40)], trading=False)
+        self.assertEqual(self.reflect_calls(), [])
+        engine = self.make(AGENT_REFLECT="0")
+        self.loop(engine, [datetime(2026, 12, 21, 15, 40)])
+        self.assertEqual(self.reflect_calls(), [])
+        self.assertIsNone(engine.store.reflection("2026-12-21"))
+
+    def test_loop_survives_reflection_failure(self):
+        engine = self.make(reflection="garbage")
+        self.loop(engine, [datetime(2026, 12, 21, 15, 31), datetime(2026, 12, 21, 15, 32)])
+        self.assertEqual(len(self.reflect_calls()), 1)                         # 冷却期内第二圈不重试
+        self.assertEqual(engine.store.reflection("2026-12-21")["status"], "error")
+
+    def test_manual_reflect_once_validates_date_and_trading_day(self):
+        factory = lambda settings, dry_run=False: self.make()
+        with patch("scheduler.market_calendar.is_trading_day", return_value=True):
+            self.assertIn("YYYY-MM-DD", runner.run_reflect_once(self.settings, trade_date="12/21", clock=lambda: CLOSE, engine_factory=factory)["error"])
+            out = runner.run_reflect_once(self.settings, trade_date="2026-12-21", dry_run=True, clock=lambda: CLOSE, engine_factory=factory)
+            self.assertEqual((out["status"], out["dry_run"]), ("done", True))
+        with patch("scheduler.market_calendar.is_trading_day", return_value=False):
+            self.assertIn("不是交易日", runner.run_reflect_once(self.settings, trade_date="2026-12-26", clock=lambda: CLOSE, engine_factory=factory)["error"])
+
+
+class TradingPromptFeedbackTests(ReflectBase):
+    def test_previous_reflection_summary_is_capped_and_only_past_days(self):
+        engine = self.make()
+        engine.store.save_reflection("2026-12-18", {"status": "done", "summary": "昨日小结" + "长" * 500, "attempts": 1})
+        engine.store.save_reflection("2026-12-17", {"status": "error", "summary": "失败的不应出现", "attempts": 1})
+        engine.store.save_reflection("2026-12-21", {"status": "done", "summary": "当日复盘不回灌当日", "attempts": 1})
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=datetime(2026, 12, 21, 13, 5), trigger="x",
+                                session="盘中", fees=engine.fees, persist=False)
+        text = observation.render(obs.data)
+        self.assertEqual(obs.data["reflection"]["date"], "2026-12-18")
+        self.assertLessEqual(len(obs.data["reflection"]["summary"]), 300)
+        self.assertIn("【你最近一次收盘复盘（2026-12-18", text)
+        self.assertNotIn("失败的不应出现", text)
+        self.assertNotIn("当日复盘不回灌当日", text)
+
+    def test_no_reflection_no_section(self):
+        engine = self.make()
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=datetime(2026, 12, 22, 10, 5), trigger="x",
+                                session="盘中", fees=engine.fees, persist=False)
+        self.assertIsNone(obs.data["reflection"])
+        self.assertNotIn("收盘复盘", observation.render(obs.data))
 
 
 if __name__ == "__main__":

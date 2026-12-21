@@ -164,6 +164,8 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
     feedback = [{"code": o["code"], "side": o["side"], "status": o["status"], "reason": o["reason"]}
                 for o in store.last_round_feedback()]
     playbook = [{"text": p["text"], "falsification": p["falsification"]} for p in store.active_playbook(now.isoformat())]
+    refl = store.last_reflection(today)
+    reflection = {"date": refl["trade_date"], "summary": (refl["summary"] or "")[:300]} if refl and refl["summary"] else None
 
     data = {
         "time": now.strftime("%Y-%m-%d %H:%M"), "weekday": "周" + WEEKDAYS[now.weekday()], "session": session, "trigger": trigger,
@@ -173,7 +175,7 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
                    "news_market": sentiment.get("market") or {}, "news_date": sentiment.get("date")},
         "candidates": cands, "pool_meta": {"fresh": bool(pool_meta.get("fresh")), "pool_date": pool_meta.get("pool_date"),
                                            "error": pool_meta.get("refresh_error", "")},
-        "recent": recent, "exit_events": exit_events, "feedback": feedback, "playbook": playbook,
+        "recent": recent, "exit_events": exit_events, "feedback": feedback, "playbook": playbook, "reflection": reflection,
         "limits": {"max_weight": settings.max_weight, "max_exposure": settings.max_exposure, "max_industry": settings.max_industry,
                    "max_positions": settings.max_positions, "min_amount_yi": settings.min_amount / 1e8,
                    "min_order_value": settings.min_order_value, "max_buys_per_day": settings.max_buys_per_day,
@@ -232,4 +234,6 @@ def render(data: dict) -> str:
     if data["playbook"]:
         lines.append("【你自己总结的经验手册（仅供参考，须结合当前行情独立判断，随时可被证伪）】")
         lines.extend(f"- {p['text']}（证伪条件: {p['falsification'] or '无'}）" for p in data["playbook"])
+    if data.get("reflection"):
+        lines.append(f"【你最近一次收盘复盘（{data['reflection']['date']}，仅供参考）】{data['reflection']['summary']}")
     return "\n".join(lines)
