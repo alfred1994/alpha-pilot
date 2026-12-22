@@ -181,6 +181,41 @@ def describe(market: str, side: str, line: float, home_cn: str, away_cn: str) ->
     return f"{'大' if side == '大' else '小'} {line:.1f}"
 
 
+def shop_play(market: Optional[str], side: Optional[str]) -> str:
+    """体彩实体店终端机口径的玩法与选项（让分永远挂在主队上）。"""
+    if market == "让分":
+        if side == "主":
+            return "让分胜负：让分主胜"
+        if side == "客":
+            return "让分胜负：让分主负（客胜）"
+        return "让分胜负"
+    if market == "大小分":
+        if side == "大":
+            return "大小分：大分"
+        if side == "小":
+            return "大小分：小分"
+        return "大小分"
+    return market or ""
+
+
+def ticket_play_mode(legs: List[dict]) -> str:
+    """竞彩篮球打票方式：单关 / 同玩法过关 / 混合过关。"""
+    markets = {leg.get("market") for leg in legs or [] if leg.get("market")}
+    if len(legs or []) <= 1:
+        if "让分" in markets:
+            return "让分胜负单关"
+        if "大小分" in markets:
+            return "大小分单关"
+        return "单关"
+    if len(markets) > 1:
+        return "混合过关"
+    if "让分" in markets:
+        return "让分胜负过关"
+    if "大小分" in markets:
+        return "大小分过关"
+    return "过关"
+
+
 def clv_points(market: str, side: str, line: float, close_ref: Optional[float]) -> Optional[float]:
     """收盘价差：我们拿到的竞彩线相对国际收盘线好多少分（正=更好）。"""
     close_ref = _num(close_ref)
@@ -230,6 +265,7 @@ def _leg_view(pick: dict, *, companion: bool = False) -> dict:
     opened = pick.get("single_open")
     return {
         "matchnum": pick.get("matchnum"), "home": pick.get("home"), "away": pick.get("away"),
+        "home_cn": pick.get("home_cn"), "away_cn": pick.get("away_cn"),
         "market": pick.get("market"), "side": pick.get("side"), "line": _num(pick.get("line")),
         "selection": _selection(pick), "odds": _num(pick.get("odds")), "p_win": _num(pick.get("p_win")),
         "ev": _num(pick.get("ev")), "single_open": None if opened is None else bool(opened),

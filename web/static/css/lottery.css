@@ -64,3 +64,29 @@ details.lottery-detail table { min-width: 560px; }
 details.lottery-detail td { white-space: nowrap; }
 .lottery-link { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 .lottery-link:hover { color: var(--ink); }
+.lottery-ticket-leg { margin: 6px 0 0; color: var(--ink); font-size: 12px; line-height: 1.6; }
+.lottery-ticket-leg small { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.lottery-ticket-warn { margin: 6px 0 0; padding: 6px 10px; border-radius: 6px; background: #dfc58b14; border: 1px solid #dfc58b33; color: var(--amber); font-size: 11px; line-height: 1.6; }
+.lottery-ticket-warn.is-error { background: #f2908314; border-color: #f2908338; color: var(--up); }
+.lottery-ticket-shop { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 11px; color: var(--muted); }
+.lottery-ticket-shop label { display: inline-flex; align-items: center; gap: 6px; }
+.lottery-ticket-shop input[type="number"] { width: 68px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 5px; background: #ffffff06; color: var(--ink); font-size: 12px; }
+.lottery-copy-btn { padding: 4px 10px; border: 1px solid #c0dfa155; border-radius: 5px; background: #c0dfa118; color: var(--accent); font-size: 11px; cursor: pointer; }
+.lottery-copy-btn:hover:not(:disabled) { background: #c0dfa12a; }
+.lottery-copy-btn:disabled { opacity: .45; cursor: not-allowed; }
+.lottery-slip-details { margin-top: 8px; }
+.lottery-slip-details > summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.lottery-slip-preview { margin: 8px 0 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: #00000028; color: var(--ink); font-size: 11px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.lottery-pick-btn { display: inline-block; margin-top: 5px; margin-left: 6px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px; background: #ffffff06; color: var(--ink); font-size: 10px; cursor: pointer; }
+.lottery-pick-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.lottery-pick-btn.is-selected { border-color: #c0dfa166; background: #c0dfa122; color: var(--accent); font-weight: 500; }
+.lottery-pick-btn:disabled { opacity: .4; cursor: not-allowed; }
+.lottery-slip-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.lottery-slip-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lottery-slip-actions button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 5px; background: #ffffff08; color: var(--ink); font-size: 11px; cursor: pointer; }
+.lottery-slip-actions button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.lottery-slip-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.lottery-slip-list { display: grid; gap: 6px; margin-top: 10px; }
+.lottery-slip-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: #ffffff04; font-size: 12px; }
+.lottery-slip-remove { padding: 1px 7px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.lottery-slip-remove:hover { color: var(--up); border-color: var(--up); }
