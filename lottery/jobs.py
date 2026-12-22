@@ -161,12 +161,17 @@ def run_capture(*, now: datetime = None, db_path: str = None, days: List[str] = 
             if any(_not_started(game, now) for game in known.values()):
                 injury_items = _fetch_injuries(fetch_injuries)
                 injury_changed = store.save_injuries(conn, injury_items, captured) if injury_items else 0
-            touched = closed = tracked = jc_errors = new_late = 0
+            touched = closed = tracked = jc_errors = espn_errors = new_late = 0
             for day in days:
                 day_games = {(key[1], key[2]): game for key, game in known.items() if key[0] == day}
                 if not day_games:
                     continue
-                espn = fetch_espn(day)
+                try:
+                    espn = fetch_espn(day)
+                except Exception as exc:  # noqa: BLE001 - 单日国际线失败不拖垮其他日期与竞彩跟踪，下一轮重抓
+                    espn_errors += 1
+                    espn = []
+                    logger.warning("ESPN 获取失败 %s: %s", day, type(exc).__name__)
                 track: Dict[tuple, dict] = {}
                 if any(_still_open(game, now) for game in day_games.values()) and _track_due(conn, day, now):
                     try:
@@ -205,7 +210,7 @@ def run_capture(*, now: datetime = None, db_path: str = None, days: List[str] = 
                     new_late += _record(conn, day, chosen, injury_items, now).get(signals.LATE_STRATEGY, 0)
             settled = settle(conn)
             summary = {"status": "ok", "days": days, "games_updated": touched, "close_lines": closed, "settled": settled,
-                       "tracked": tracked, "jc_errors": jc_errors, "new_late_picks": new_late,
+                       "tracked": tracked, "jc_errors": jc_errors, "espn_errors": espn_errors, "new_late_picks": new_late,
                        "injuries_available": injury_items is not None, "injury_teams_changed": injury_changed}
             store.finish_run(conn, run_id, "ok", json.dumps(summary, ensure_ascii=False))
             return summary

@@ -298,6 +298,11 @@ def cmd_style_shadow(args):
     from strategy.style_shadow import run_daily
     client = HiThinkClient(timeout=60)
     summary = run_daily(client=client if client.available else None)
+    try:  # 行业集中度上限用的行业缓存：只补持仓+最新风格池里缺失的代码；失败只影响行业上限，不影响风格池
+        from data.industry_map import live_codes, refresh_industry_map
+        summary["industry_map"] = refresh_industry_map(live_codes())
+    except Exception as exc:  # noqa: BLE001
+        summary["industry_map"] = f"error: {type(exc).__name__}: {exc}"
     if summary.get("status") == "ok":
         # 学习闭环：按影子证据每周至多调整一次风格名额或持有期；失败不影响风格池本身。
         try:
@@ -551,6 +556,34 @@ def cmd_auto(args):
         force_scan=args.force_scan,
     )
     return result
+
+
+def cmd_ai_agent(args):
+    """AI 自主交易员（竞技场模式，纸面）：长驻循环 / 单轮 / dry-run"""
+    from agent.runner import run_loop, run_once, run_reflect_once
+    from agent.settings import AgentSettings
+
+    settings = AgentSettings.from_env()
+    if args.ai_agent_reflect or args.ai_agent_reflect_dry_run:
+        result = run_reflect_once(settings, trade_date=args.date, dry_run=args.ai_agent_reflect_dry_run)
+        if args.ai_agent_reflect_dry_run:
+            print(result.get("prompt", ""))
+            print("-" * 65)
+        print(json.dumps({k: v for k, v in result.items() if k not in ("prompt", "raw_response")}, ensure_ascii=False, indent=2, default=str))
+        return {"errors": [result["error"]]} if result.get("status") == "error" else result
+    if args.ai_agent:
+        print(f"AI 交易员循环启动 agent={settings.agent_id} model={settings.model} enabled={settings.enabled}")
+        return run_loop(settings)
+    result = run_once(settings, dry_run=args.ai_agent_dry_run)
+    if args.verbose:
+        print(result.get("prompt", ""))
+        print("-" * 65)
+        print(result.get("raw_response") or "(无模型输出)")
+        print("-" * 65)
+    summary = {k: v for k, v in result.items() if k not in ("prompt", "raw_response")}
+    summary["prompt_chars"] = len(result.get("prompt") or "")
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return {"errors": [result["error"]]} if result.get("status") == "error" else result
 
 
 def cmd_health():
@@ -1013,6 +1046,8 @@ def main():
   python main.py --ops-status  # 健康/Watchdog/报告一页汇总
   python main.py --closure-check # 检查今日正式模拟盘闭环缺口
   python main.py --closure-repair # 在安全窗口内尝试补齐闭环缺口
+  python main.py --ai-agent-dry-run --verbose # AI自主交易员干跑一轮（不成交），详见 docs/ai-agent.md
+  python main.py --ai-agent-reflect-dry-run   # AI自主交易员复盘干跑（打印提示词与结果，不写库）
         """,
     )
 
@@ -1059,6 +1094,12 @@ def main():
     group.add_argument("--stop-check", action="store_true", help="盘中止损巡检")
     group.add_argument("--auto", action="store_true", help="自动盯盘交易员（循环运行，默认模拟盘）")
     group.add_argument("--auto-once", action="store_true", help="自动盯盘交易员（只运行一轮，用于测试）")
+    group.add_argument("--ai-agent", action="store_true", help="AI自主交易员竞技场（独立纸面账户长驻循环，需 AGENT_ENABLED=1）")
+    group.add_argument("--ai-agent-once", action="store_true", help="AI自主交易员单轮决策（盘外自动降级为dry-run）")
+    group.add_argument("--ai-agent-dry-run", action="store_true", help="AI自主交易员干跑：构建观察+调用模型+护栏，不成交")
+    group.add_argument("--ai-agent-reflect", action="store_true", help="AI自主交易员每日复盘（默认今天，可配 --date 补跑；已复盘的日期不重复）")
+    group.add_argument("--ai-agent-reflect-dry-run", action="store_true", help="AI自主交易员复盘干跑：打印提示词与解析结果，不写任何东西")
+    parser.add_argument("--date", default=None, help="复盘日期 YYYY-MM-DD（配合 --ai-agent-reflect*）")
     group.add_argument("--auto-rehearse", action="store_true", help="连续多日自动盯盘演练（隔离数据库）")
     group.add_argument("--paper-observe", action="store_true", help="有限轮正式模拟盘观察（写入正式库，默认模拟盘）")
     group.add_argument("--health", action="store_true", help="系统健康检查")
@@ -1230,6 +1271,8 @@ def main():
         result = cmd_stop_check()
     elif args.auto or args.auto_once:
         result = cmd_auto(args)
+    elif args.ai_agent or args.ai_agent_once or args.ai_agent_dry_run or args.ai_agent_reflect or args.ai_agent_reflect_dry_run:
+        result = cmd_ai_agent(args)
     elif args.auto_rehearse:
         result = cmd_auto_rehearsal(args)
     elif args.paper_observe:

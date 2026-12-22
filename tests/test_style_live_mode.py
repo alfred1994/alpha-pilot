@@ -217,7 +217,8 @@ class VetoReviewTest(unittest.TestCase):
 
 
 class StyleOrdersTest(unittest.TestCase):
-    def build(self, scored, *, account=None, reviewer=None, directive=None, allocation=None, stop_outs=None):
+    def build(self, scored, *, account=None, reviewer=None, directive=None, allocation=None, stop_outs=None,
+              industries=None):
         plan = plan_stub()
         calls = []
 
@@ -226,7 +227,8 @@ class StyleOrdersTest(unittest.TestCase):
             return {"veto": False, "failed": False, "category": "none", "evidence": "", "confidence": 0.6,
                     "reasoning": "未发现否决事实", "decision_id": 7}
         with patch.object(pipeline, "_refresh_signal_prices", no_refresh), \
-                patch.object(pipeline, "_recent_stop_out_days", return_value=dict(stop_outs or {})):
+                patch.object(pipeline, "_recent_stop_out_days", return_value=dict(stop_outs or {})), \
+                patch("data.industry_map.load_industry_map", return_value=dict(industries or {})):
             pipeline._style_pool_orders(plan, scored, directive=directive or {"valid_for_date": True},
                                         regime="bear", remaining=lambda: 300, account=account or FakeAccount(),
                                         reviewer=reviewer or default_reviewer,
@@ -312,6 +314,166 @@ class StyleOrdersTest(unittest.TestCase):
         plan, calls = self.build([scored_item("600001", 80)], directive={"valid_for_date": False})
         self.assertEqual(calls, [])
         self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_STALE_DIRECTIVE"))
+
+
+class StyleIndustryCapTest(unittest.TestCase):
+    build = StyleOrdersTest.build
+    BANKS = {f"60000{i}": "J66货币金融服务" for i in range(1, 6)}
+
+    def test_fourth_bank_skipped_and_next_candidate_fills_slot(self):
+        held = {"601001": {"shares": 100}, "601002": {"shares": 100}}  # 已持 2 只银行，上限 3
+        industries = {**self.BANKS, "601001": "J66货币金融服务", "601002": "J66货币金融服务",
+                      "600777": "C27医药制造业"}
+        scored = [scored_item("600001", 90), scored_item("600002", 85), scored_item("600003", 80),
+                  scored_item("600777", 70)]
+        plan, calls = self.build(scored, account=FakeAccount(cash=90000.0, positions=held), industries=industries)
+        self.assertEqual([o.code for o in plan.orders], ["600001", "600777"])  # 只再进 1 只银行，医药顶上
+        self.assertEqual(sorted(calls), ["600001", "600777"])
+        for code in ("600002", "600003"):
+            self.assertTrue(plan.hold_reasons[code].startswith("HOLD_INDUSTRY_CAP(J66货币金融服务已3/上限3)"))
+
+    def test_unknown_industry_not_blocked_and_cap_can_be_disabled(self):
+        scored = [scored_item(f"60000{i}", 90 - i) for i in range(1, 5)]
+        plan, _ = self.build(scored, industries={})  # 缓存缺失：全部未知，不拦截
+        self.assertEqual(len(plan.orders), 3)
+        self.assertFalse(any(r.startswith("HOLD_INDUSTRY_CAP") for r in plan.hold_reasons.values()))
+        with patch("config.STYLE_MAX_PER_INDUSTRY", 0):
+            plan, _ = self.build(scored, industries=self.BANKS)
+        self.assertEqual(len(plan.orders), 3)  # 0 = 关闭
+
+    def test_select_counts_this_round_and_dedups_multi_style_code(self):
+        items = [{**scored_item(f"60000{i}", 90 - i, styles=("oversold_rebound", "factor_top")),
+                  "pool_ranks": {"oversold_rebound": i, "factor_top": i}} for i in range(1, 6)]
+        selected, reasons = sc.select_style_candidates(
+            items, min_factor_score=0, max_reviews=6, quotas={"oversold_rebound": 2, "factor_top": 2},
+            industry_cap=3, industry_of=self.BANKS.get)
+        self.assertEqual([i["code"] for i in selected], ["600001", "600002", "600003"])
+        self.assertEqual(sorted(reasons), ["600004", "600005"])
+        self.assertTrue(all(r.startswith("HOLD_INDUSTRY_CAP") for r in reasons.values()))
+
+
+class StyleDirectiveControlsTest(unittest.TestCase):
+    build = StyleOrdersTest.build
+
+    @staticmethod
+    def directive(**controls):
+        return {"valid_for_date": True, "style_controls": {"reason": "测试", **controls}}
+
+    def test_ai_exposure_lowered_blocks_new_buys_without_sells(self):
+        held = {"600900": {"shares": 1000, "buy_price": 10.0, "buy_date": "2026-10-01"}}
+        account = FakeAccount(cash=70000.0, positions=held)  # 已用 30%
+        plan, calls = self.build([scored_item("600001", 80)], account=account,
+                                 directive=self.directive(max_total_exposure=0.25))
+        self.assertEqual((calls, plan.orders), ([], []))  # 既不买也不产生卖单
+        self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_EXPOSURE_CAP(仓位30%/上限25%"))
+        plan, _ = self.build([scored_item("600001", 80)], account=account)  # 同样账户无指令：照常买入
+        self.assertEqual([o.code for o in plan.orders], ["600001"])
+
+    def test_ai_daily_buys_lowered_and_clamped_by_config(self):
+        scored = [scored_item(f"60000{i}", 90 - i) for i in range(1, 6)]
+        plan, _ = self.build(scored, directive=self.directive(max_daily_buys=1))
+        self.assertEqual(len(plan.orders), 1)
+        plan, calls = self.build(scored, directive=self.directive(max_daily_buys=0))
+        self.assertEqual((plan.orders, calls), ([], []))
+        self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_BUY_BUDGET(今日已开0/上限0)"))
+        plan, _ = self.build(scored, directive=self.directive(max_daily_buys=99, max_total_exposure=0.99))
+        self.assertEqual(len(plan.orders), 3)  # 越界被钳回配置上限 3 / 60%
+
+    def test_invalid_or_stale_directive_controls_fall_back(self):
+        scored = [scored_item(f"60000{i}", 90 - i) for i in range(1, 6)]
+        plan, _ = self.build(scored, directive={"valid_for_date": True, "style_controls": "junk"})
+        self.assertEqual(len(plan.orders), 3)
+        plan, calls = self.build(scored, directive={"valid_for_date": False, "style_controls": {"max_daily_buys": 3}})
+        self.assertEqual((plan.orders, calls), ([], []))  # 过期指令仍禁止开仓
+        self.assertTrue(plan.hold_reasons["600001"].startswith("HOLD_STALE_DIRECTIVE"))
+
+
+class IndustryMapTest(unittest.TestCase):
+    BANK = "J66货币金融服务"
+
+    @staticmethod
+    def rows(*pairs):
+        return [["2026-12-14", ("sh." if c.startswith("6") else "sz.") + c, "名", ind, "证监会行业分类"] for c, ind in pairs]
+
+    def test_refresh_only_fetches_missing_codes_and_merges(self):
+        from data import industry_map
+        calls = []
+
+        def fetch(bs_codes):
+            calls.append(list(bs_codes))
+            return {"data": self.rows(("600000", self.BANK), ("000001", self.BANK), ("600001", ""))}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "industry_map.json")
+            self.assertEqual(industry_map.load_industry_map(path), {})  # 缺文件：空表
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "000001", "600001", "bad"], path, fetch=fetch), 2)
+            self.assertEqual(calls[0], ["sz.000001", "sh.600000", "sh.600001"])  # 前缀按板块映射，非法代码丢弃
+            self.assertEqual(industry_map.load_industry_map(path), {"600000": self.BANK, "000001": self.BANK})
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "000001"], path, fetch=fetch), 0)
+            self.assertEqual(len(calls), 1)  # 已缓存的不再联网
+
+    def test_partial_or_failed_fetch_never_shrinks_existing_cache(self):
+        from data import industry_map
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "industry_map.json")
+            industry_map.refresh_industry_map(["600000", "000001"], path,
+                                              fetch=lambda c: {"data": self.rows(("600000", self.BANK), ("000001", self.BANK))})
+            before = dict(industry_map.load_industry_map(path))
+            self.assertIsNone(industry_map.refresh_industry_map(["600036"], path, fetch=lambda c: None))  # 整体失败
+            self.assertEqual(industry_map.refresh_industry_map(["600036", "601398"], path,
+                             fetch=lambda c: {"data": self.rows(("601398", self.BANK))}), 1)  # 残缺：只补拿到的
+            self.assertEqual(industry_map.refresh_industry_map(["600036"], path, fetch=lambda c: {"data": []}), 0)
+            now = industry_map.load_industry_map(path)
+            self.assertEqual({k: now[k] for k in before}, before)
+            self.assertNotIn("600036", now)  # 没拿到的留空（按未知处理），等下次补
+
+    def test_large_backfill_keeps_finished_batches_when_a_later_batch_fails(self):
+        from data import industry_map
+        results = [{"data": self.rows(("600000", self.BANK))}, None]
+        with tempfile.TemporaryDirectory() as folder, patch.object(industry_map, "CHUNK", 1):
+            path = os.path.join(folder, "industry_map.json")
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "600001", "600002"], path, fetch=lambda c: results.pop(0)), 1)
+            self.assertEqual(industry_map.load_industry_map(path), {"600000": self.BANK})
+
+    def test_worker_relogins_after_session_drop_and_returns_partial_on_deadline(self):
+        from data import history
+
+        class FakeResult:
+            def __init__(self, code, error):
+                self.error_code, self._rows = error, ([["d", code, "名", "J66货币金融服务", "c"]] if error == "0" else [])
+
+            def next(self):
+                if self._rows and not getattr(self, "_got", False):
+                    self._got = True
+                    return True
+                return False
+
+            def get_row_data(self):
+                return self._rows[0]
+
+        class FakeBs:
+            def __init__(self):
+                self.logins, self.drop_next = 0, True
+
+            def login(self):
+                self.logins += 1
+
+            def logout(self):
+                pass
+
+            def query_stock_industry(self, code):
+                if self.drop_next:
+                    self.drop_next = False
+                    return FakeResult(code, "10001001")  # 用户未登录
+                return FakeResult(code, "0")
+        fake = FakeBs()
+        with patch.object(history, "bs", fake), patch("time.sleep"):
+            result = history._query_stock_industry_rows(("sh.600000", "sz.000001"))
+        self.assertEqual([r[1] for r in result["data"]], ["sh.600000", "sz.000001"])
+        self.assertEqual((result["failed"], fake.logins), ([], 2))  # 掉线后重新登录并重试成功
+        fake.drop_next = True
+        with patch.object(history, "bs", fake), patch("time.sleep"):
+            result = history._query_stock_industry_rows(("sh.600000",), deadline=-1)  # 超时：带已有结果返回
+        self.assertEqual(result["data"], [])
 
 
 class StopCooldownLookupTest(unittest.TestCase):

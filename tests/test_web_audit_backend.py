@@ -110,6 +110,9 @@ def test_status_positions_shadow_do_not_open_writable_database():
             assert client.get("/api/positions").status_code == 200
             shadow = client.get("/api/shadow/leaderboard")
             assert shadow.status_code == 200 and shadow.json()["available"] is False
+        from web.routers.status import _build_shadow_leaderboard
+        with patch("config.CANDIDATE_SOURCE", "style_pools"):
+            assert _build_shadow_leaderboard()["available"] is False
         assert opened and all(opened)
 
 

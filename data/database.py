@@ -45,7 +45,7 @@ class Database:
             db.get_kline_cached("600519", "2024-01-01", "2024-12-31", source_func)
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: str = None, readonly: bool = False):
         self.db_path = db_path or DB_PATH
@@ -404,6 +404,7 @@ class Database:
                 slippage_rate     REAL DEFAULT 0,
                 outcome_label     TEXT,
                 evaluated_at      TEXT,
+                eval_state        TEXT,
                 created_at        TEXT DEFAULT CURRENT_TIMESTAMP,
                 updated_at        TEXT DEFAULT CURRENT_TIMESTAMP
             )
@@ -492,6 +493,8 @@ class Database:
                 "net_return_10d": "REAL",
                 "fee_rate": "REAL DEFAULT 0",
                 "slippage_rate": "REAL DEFAULT 0",
+                # 终态标记：不可能成熟的观察不再进入回填队列，不影响 outcome_label。
+                "eval_state": "TEXT",
             }
             for name, definition in additions.items():
                 if name not in columns:
@@ -529,7 +532,7 @@ class Database:
                 net_return_1d REAL, net_return_3d REAL,
                 net_return_5d REAL, net_return_10d REAL,
                 fee_rate REAL DEFAULT 0, slippage_rate REAL DEFAULT 0,
-                outcome_label TEXT, evaluated_at TEXT,
+                outcome_label TEXT, evaluated_at TEXT, eval_state TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
@@ -673,16 +676,16 @@ class Database:
         return int(c.lastrowid) if c.rowcount else 0
 
     def get_candidate_outcomes(self, pending_only: bool = False,
-                               limit: int = 1000) -> List[Dict]:
-        """读取候选反事实结果，供盘后评估和看板使用。"""
-        # T+5 只决定标签成熟，T+10 仍需在后续交易日继续回填。
-        where = "WHERE return_10d IS NULL" if pending_only else ""
+                               limit: int = 1000, after_id: int = 0) -> List[Dict]:
+        """读取候选反事实结果，供盘后评估和看板使用；after_id 供待回填队列按主键分页。"""
+        # T+5 只决定标签成熟，T+10 仍需在后续交易日继续回填；已置终态的不再待回填。
+        where = "WHERE return_10d IS NULL AND eval_state IS NULL AND id > ?" if pending_only else "WHERE id > ?"
         rows = self.conn.execute(f"""
             SELECT * FROM candidate_outcomes
             {where}
-            ORDER BY observation_date ASC, id ASC
+            ORDER BY id ASC
             LIMIT ?
-        """, (limit,)).fetchall()
+        """, (after_id, limit)).fetchall()
         return [dict(row) for row in rows]
 
     def update_candidate_outcome(self, outcome_id: int, updates: Dict):
@@ -691,6 +694,7 @@ class Database:
             "return_1d", "return_3d", "return_5d", "return_10d",
             "mfe_5d", "mae_5d", "outcome_label", "evaluated_at",
             "net_return_1d", "net_return_3d", "net_return_5d", "net_return_10d",
+            "eval_state",
         }
         safe = {key: value for key, value in updates.items() if key in allowed}
         if not safe:

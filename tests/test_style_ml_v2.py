@@ -87,7 +87,7 @@ class RecordTests(unittest.TestCase):
                 rows = conn.execute("SELECT date, COUNT(*), MIN(model_version) FROM ml_scores_v2 GROUP BY 1").fetchall()
                 self.assertEqual(rows, [(dates[200], 12, v2.MODEL_VERSION), (dates[205], 12, v2.MODEL_VERSION),
                                         (dates[220], 12, v2.MODEL_VERSION)])
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM ml_scores").fetchone()[0], 0, "不写 v1 表")
+                self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='ml_scores'").fetchone(), "不再建 v1 表")
 
 
 class ReportTests(unittest.TestCase):

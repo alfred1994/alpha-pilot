@@ -15,7 +15,7 @@ import logging
 import os
 import sqlite3
 from contextlib import closing
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger("strategy.style_candidates")
 
@@ -131,7 +131,9 @@ def to_scored(items: List[dict]) -> List[dict]:
 
 
 def select_style_candidates(scored: List[dict], *, min_factor_score: float, max_reviews: int,
-                            quotas: Dict[str, int] = None) -> Tuple[List[dict], Dict[str, str]]:
+                            quotas: Dict[str, int] = None, industry_cap: int = 0,
+                            industry_of: Callable[[str], Optional[str]] = None,
+                            held_codes: Iterable[str] = ()) -> Tuple[List[dict], Dict[str, str]]:
     """按风格名额加权轮转选出送否决复核的候选；返回 (入选, 拒绝原因)。
 
     每个风格内部按入池排名（pool_ranks，缺失时按因子分）排序；风格之间按
@@ -139,6 +141,8 @@ def select_style_candidates(scored: List[dict], *, min_factor_score: float, max_
     不再全局按因子分排序——factor_top 的因子分天然最高，全局排序会让其他风格永远轮不到。
     ``quotas`` 为空时各风格等权；名额为 0 或不在 quotas 中的风格不参与。
     入选项会写入 ``selected_style``，用于成交归因。
+    行业上限：``industry_cap>0`` 时，持仓（``held_codes``）加本轮已入选的同行业数达到上限，
+    该候选记 ``HOLD_INDUSTRY_CAP`` 并跳过，名额由同风格下一名顶上；行业未知（``industry_of`` 返回空）不受限。
     """
     selected, reasons, queues = [], {}, {}
     for item in scored:
@@ -156,15 +160,27 @@ def select_style_candidates(scored: List[dict], *, min_factor_score: float, max_
         queue.sort(key=lambda x: ((x.get("pool_ranks") or {}).get(style, 10 ** 6), -x["factor_score"], x["code"]))
     picked = {s: 0 for s in queues}
     chosen = set()
+    counts: Dict[str, int] = {}
+    for code in held_codes if industry_cap > 0 and industry_of else ():
+        held_industry = industry_of(code)
+        if held_industry:
+            counts[held_industry] = counts.get(held_industry, 0) + 1
     while len(selected) < max_reviews:
         for queue in queues.values():
-            while queue and queue[0]["code"] in chosen:
+            while queue and (queue[0]["code"] in chosen or queue[0]["code"] in reasons):
                 queue.pop(0)
         live = [s for s in queues if weights[s] > 0 and queues[s]]
         if not live:
             break
         style = min(live, key=lambda s: (picked[s] / weights[s], -weights[s], s))
         item = queues[style].pop(0)
+        industry = industry_of(item["code"]) if industry_cap > 0 and industry_of else None
+        if industry and counts.get(industry, 0) >= industry_cap:
+            # 只增不减：一旦超限，该行业本轮对后续候选同样超限
+            reasons[item["code"]] = f"HOLD_INDUSTRY_CAP({industry}已{counts[industry]}/上限{industry_cap})"
+            continue
+        if industry:
+            counts[industry] = counts.get(industry, 0) + 1
         item["selected_style"] = style
         picked[style] += 1
         chosen.add(item["code"])

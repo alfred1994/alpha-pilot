@@ -127,47 +127,6 @@ class ShadowRunTests(unittest.TestCase):
             self.assertFalse(report["styles"]["low_vol_defensive"]["promotion_ready"], "单日样本不得晋级")
             self.assertIn("晋级门槛", ss.format_report(report))
 
-    def test_ml_shadow_scores_rescale_skip_history_and_report_rank_ic(self):
-        panel = synthetic_panel()
-        panel["raw_close"] = panel["close"] / 3  # 后复权价 ≠ 不复权价
-        dates = list(panel["close"].index)
-        codes = list(panel["close"].columns)
-        frames = ss._ml_frames(panel, dates[-1], codes[:2] + ["999999"])
-        self.assertEqual(sorted(frames), codes[:2])
-        self.assertAlmostEqual(frames[codes[0]]["close"].iloc[-1], panel["raw_close"][codes[0]].iloc[-1])
-        self.assertEqual(len(frames[codes[0]]), ss.ML_HISTORY_BARS)
-
-        with tempfile.TemporaryDirectory() as folder:
-            db = os.path.join(folder, "shadow.db")
-            seen = []
-
-            def fake_predict(frames):
-                seen.append(len(frames))
-                return {code: float(i) for i, code in enumerate(frames)}, {"model_version": "v", "data_cutoff": dates[-1]}
-            with closing(ss.connect(db)) as conn:
-                self.assertEqual(ss.record_ml_scores(conn, panel, dates[-2], codes, fake_predict)["reason"],
-                                 "not_latest_date")
-                self.assertEqual(ss.record_ml_scores(conn, panel, dates[-1], codes, fake_predict)["scored"], len(codes))
-                late = ss.record_ml_scores(conn, panel, dates[-1], codes,
-                                           lambda f: ({"600000": 1.0}, {"data_cutoff": "2999-01-01"}))
-                self.assertEqual(late["status"], "skipped")
-                self.assertEqual(ss.record_ml_scores(conn, panel, dates[-1], codes,
-                                                     lambda f: ({}, {"reason": "artifact_not_found"}))["status"],
-                                 "unavailable")
-                # 植入完美信号：ML 分 = 历史某日之后 5 日真实收益
-                fwd = sp.forward_returns(panel, 5)
-                rows = [(d, c, float(fwd.loc[d, c]), "v") for d in dates[-40:-20] for c in codes]
-                conn.executemany("INSERT OR REPLACE INTO ml_scores VALUES (?,?,?,?)", rows)
-                conn.execute("INSERT INTO style_candidates VALUES (?,?,?,?,?,?)",
-                             (dates[-40], "factor_top", codes[0], 1, 1.0, "{}"))
-                conn.commit()
-            self.assertEqual(seen, [len(codes)] * 1)
-            report = ss.evaluate(db_path=db, main_db=os.path.join(folder, "none.db"), panel=panel, horizons=(5,))
-            self.assertEqual(report["ml"]["5d"]["signal_days"], 20)
-            self.assertGreater(report["ml"]["5d"]["mean_rank_ic"], 0.9)
-            self.assertTrue(report["ml"]["promotion_ready"])
-            self.assertIn("池内 ML 分", ss.format_report(report))
-
     def test_laya_text_sentiment_rank_ic_and_gate(self):
         import json
         panel = synthetic_panel()
@@ -210,6 +169,30 @@ class ShadowRunTests(unittest.TestCase):
         self.assertEqual(ss.latest_report(datetime(2026, 9, 1)), "2026-2")
         self.assertEqual(ss.latest_report(datetime(2026, 5, 6)), "2026-1")
         self.assertEqual(ss.latest_report(datetime(2026, 3, 1)), "2025-4")
+
+    def test_run_daily_also_covers_stocks_outside_style_universe(self):
+        panel = synthetic_panel()
+        panel["amount"].iloc[:, 40:] = 1e6            # 后 20 只流动性不足，不在风格股票池
+        requested = []
+
+        class Client:
+            available = True
+
+            def get_valuations(self, codes):
+                requested.append(list(codes))
+                return {"item": [{"ticker": c, "name": "股", "pe_ttm": 10, "pb_mrq": 1} for c in codes]}
+
+            def get_indicators(self, code, report):
+                return {"abilities": [{"indicators": [{"index_id": "index_weighted_avg_roe", "value": "12.5"}]}]}
+        with tempfile.TemporaryDirectory() as folder:
+            db = os.path.join(folder, "s.db")
+            summary = ss.run_daily(panel=panel, db_path=db, main_db=os.path.join(folder, "none.db"), client=Client(), now=datetime(2025, 8, 1))
+            self.assertEqual(summary["status"], "ok")
+            with closing(ss.connect(db)) as conn:
+                for table in ("valuations", "fundamentals"):
+                    self.assertEqual({r[0] for r in conn.execute(f"SELECT code FROM {table}")}, set(panel["close"].columns))
+        flat = [c for batch in requested for c in batch]
+        self.assertEqual(len(flat), len(set(flat)))
 
     def test_fundamental_refresh_respects_budget_and_priority(self):
         class Client:

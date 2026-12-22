@@ -218,6 +218,19 @@ def main():
         assert_true("执行审计: 计划2笔，成交1笔，阻断/跳过1笔，失败0笔" in report["markdown"], "Markdown包含执行审计摘要")
         assert_true("下一轮参数: Top2，最低分60，单票仓位上限9.6%" in report["markdown"], "Markdown包含下一轮参数影响")
         assert_true("Prompt进化建议: 1条生效" in report["markdown"], "Markdown包含prompt进化建议数量")
+        assert_true("风格池参数" not in report["markdown"], "没有 AI 风格池控制值时不显示该行")
+        with Database(db_path=db_path) as db:
+            db.save_strategy_directive({
+                "version": "directive-test", "review_date": "2026-06-05", "effective_date": "2026-06-06",
+                "regime": "sideways", "summary": "s", "diagnosis": "d", "rationale": "r",
+                "params": {"top_k": 2, "min_score": 60, "max_weight": 0.1},
+                "style_controls": {"max_total_exposure": 0.4, "max_daily_buys": 1, "reason": "震荡降速"},
+            })
+        with_controls = generate_ai_trader_report(
+            days=3, end_date="2026-06-06", db_path=db_path, output_dir=output_dir,
+            control_file=control_path, save=False)
+        assert_true("风格池参数(AI生效): 总仓位上限40%，每日新开仓≤1只（来源ai_directive）：震荡降速"
+                    in with_controls["markdown"], "日报显示 AI 实际设置的风格池控制值与原因")
         assert_true("分层记忆: 共1条" in report["markdown"], "Markdown包含分层记忆摘要")
         assert_true("报告测试长期记忆" in report["markdown"], "Markdown包含长期记忆内容")
         assert_true("状态归因: 无循环0天，仅复盘0天，暂停1天，休市1天" in report["markdown"], "Markdown包含状态归因")
