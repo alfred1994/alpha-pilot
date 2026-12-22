@@ -77,7 +77,9 @@ def _pick_view(row: dict) -> dict:
         "id": row["id"], "sale_date": row["sale_date"], "matchnum": row.get("matchnum"),
         "matchup": f"{away_cn} @ {home_cn}", "strategy": row["strategy"],
         "strategy_label": stats.STRATEGY_LABELS.get(row["strategy"], row["strategy"]),
-        "market": row["market"], "selection": signals.describe(row["market"], row["side"], row["line"], home_cn, away_cn),
+        "market": row["market"], "side": row.get("side"), "line": row.get("line"),
+        "selection": signals.describe(row["market"], row["side"], row["line"], home_cn, away_cn),
+        "shop_option": signals.shop_play(row["market"], row.get("side")),
         "odds": row["odds"], "ref_line": row.get("ref_line"), "edge": row.get("edge"),
         "p_win": row.get("p_win"), "ev": row.get("ev"),
         "single_open": None if row.get("single_open") is None else bool(row["single_open"]),
@@ -109,12 +111,65 @@ def _stored_tickets(conn) -> list:
     return out
 
 
-def _public_ticket(ticket: dict) -> dict:
-    fields = ("matchnum", "selection", "market", "odds", "p_win", "ev", "companion", "result", "single_open")
+def _leg_latest(game: Optional[dict], market: Optional[str], side: Optional[str]):
+    latest = (game or {}).get("jc_latest")
+    if not latest:
+        return None, None
+    if market == "让分":
+        odds = latest.get("jc_odds") or [None, None]
+        sp = odds[0] if side == "主" else odds[1] if side == "客" else None
+        return latest.get("jc_line"), sp
+    if market == "大小分":
+        odds = latest.get("jc_total_odds") or [None, None]
+        sp = odds[0] if side == "大" else odds[1] if side == "小" else None
+        return latest.get("jc_total"), sp
+    return None, None
+
+
+def _public_ticket(ticket: dict, *, games_by_key: Optional[dict] = None) -> dict:
+    fields = ("matchnum", "selection", "market", "side", "line", "odds", "p_win", "ev", "companion", "result", "single_open")
+    games_by_key = games_by_key or {}
+    legs_out = []
+    buy_ends = []
+    closed_flags = []
+    line_changed = False
+    for leg in ticket.get("legs") or []:
+        game = games_by_key.get((leg.get("home"), leg.get("away"))) or games_by_key.get(leg.get("matchnum"))
+        home_cn = leg.get("home_cn") or (game or {}).get("home") or KEY2CN.get(leg.get("home") or "")
+        away_cn = leg.get("away_cn") or (game or {}).get("away") or KEY2CN.get(leg.get("away") or "")
+        matchup = f"{away_cn}(客) VS {home_cn}(主)" if home_cn and away_cn else None
+        latest_line, latest_odds = _leg_latest(game, leg.get("market"), leg.get("side"))
+        changed = (
+            (latest_line is not None and leg.get("line") is not None and latest_line != leg.get("line"))
+            or (latest_odds is not None and leg.get("odds") is not None and latest_odds != leg.get("odds"))
+        )
+        if changed:
+            line_changed = True
+        buy_end = (game or {}).get("buy_end")
+        if buy_end:
+            parsed = injuries.parse_time(buy_end)
+            if parsed is not None:
+                buy_ends.append((parsed, buy_end))
+        sale_closed = (game or {}).get("sale_closed")
+        if sale_closed is not None:
+            closed_flags.append(bool(sale_closed))
+        row = {key: leg.get(key) for key in fields}
+        row.update({
+            "home_cn": home_cn, "away_cn": away_cn, "matchup": matchup,
+            "shop_option": signals.shop_play(leg.get("market"), leg.get("side")),
+            "buy_end": buy_end, "sale_closed": sale_closed,
+            "latest_line": latest_line if changed else None,
+            "latest_odds": latest_odds if changed else None,
+        })
+        legs_out.append(row)
+    earliest_end = min(buy_ends, key=lambda pair: pair[0])[1] if buy_ends else None
+    ticket_closed = True if any(closed_flags) else (False if closed_flags else None)
     return {
         "sale_date": ticket.get("sale_date"), "strategy": ticket.get("strategy"),
-        "type": ticket.get("type"), "role": ticket.get("role"), "label": ticket.get("label"),
-        "legs": [{key: leg.get(key) for key in fields} for leg in ticket.get("legs") or []],
+        "type": ticket.get("type"), "role": ticket.get("role"),
+        "play_mode": signals.ticket_play_mode(legs_out), "label": ticket.get("label"),
+        "legs": legs_out, "buy_end": earliest_end, "sale_closed": ticket_closed,
+        "line_changed": line_changed,
         "odds": ticket.get("odds"), "p_win": ticket.get("p_win"), "ev": ticket.get("ev"),
         "breakeven": ticket.get("breakeven"), "note": ticket.get("note"),
         "result": ticket.get("result"), "pnl": ticket.get("pnl"),
@@ -258,7 +313,12 @@ def lottery_games(sale_date: Optional[date] = None):
                 subset = [r for r in day_picks if r["strategy"] == key]
             if subset:
                 day_summary.append({"key": key, "label": stats.STRATEGY_LABELS[key], **stats.summarize(subset)})
-        public_tickets = [_public_ticket(t) for t in tickets if t.get("strategy") == "sharp"]
+        games_by_key = {}
+        for game, item in zip(games, out):
+            games_by_key[(game["home"], game["away"])] = item
+            if game.get("matchnum"):
+                games_by_key[game["matchnum"]] = item
+        public_tickets = [_public_ticket(t, games_by_key=games_by_key) for t in tickets if t.get("strategy") == "sharp"]
         return {"success": True, "available": True, "sale_date": day, "latest_sale_date": latest_day,
                 "prev_sale_date": prev_day, "next_sale_date": next_day, "games": out,
                 "day_summary": day_summary, "tickets": public_tickets,

@@ -218,6 +218,16 @@ class SignalTests(unittest.TestCase):
         self.assertEqual([c["edge"] for c in chosen], [4.0, 3.0], "偏离 12 分视为错配，偏离 1 分不达标")
         self.assertEqual(len(signals.select_picks(games, max_picks=3, already=2)), 1)
 
+    def test_shop_play_and_ticket_play_mode(self):
+        self.assertEqual(signals.shop_play("让分", "主"), "让分胜负：让分主胜")
+        self.assertEqual(signals.shop_play("让分", "客"), "让分胜负：让分主负（客胜）")
+        self.assertEqual(signals.shop_play("大小分", "大"), "大小分：大分")
+        self.assertEqual(signals.shop_play("大小分", "小"), "大小分：小分")
+        self.assertEqual(signals.ticket_play_mode([{"market": "让分"}]), "让分胜负单关")
+        self.assertEqual(signals.ticket_play_mode([{"market": "大小分"}]), "大小分单关")
+        self.assertEqual(signals.ticket_play_mode([{"market": "让分"}, {"market": "让分"}]), "让分胜负过关")
+        self.assertEqual(signals.ticket_play_mode([{"market": "让分"}, {"market": "大小分"}]), "混合过关")
+
     def test_grade_and_clv(self):
         self.assertEqual(signals.grade("让分", "主", 1.5, 100, 101, 1.7), ("赢", 0.7))
         self.assertEqual(signals.grade("让分", "客", 1.5, 100, 101, 1.7), ("输", -1.0))
@@ -499,6 +509,14 @@ class PublicApiTests(unittest.TestCase):
         self.assertTrue(games["games"][0]["analysis"], "开赛前展示偏离与期望值")
         self.assertEqual(len(games["games"][0]["picks"]), 3)
         self.assertEqual([(t["type"], t["role"]) for t in games["tickets"]], [("单关", "研究")])
+        ticket = games["tickets"][0]
+        self.assertEqual(ticket["play_mode"], "让分胜负单关")
+        self.assertEqual(ticket["buy_end"], "2026-10-31T23:00:00+08:00")
+        self.assertFalse(ticket["sale_closed"])
+        self.assertFalse(ticket["line_changed"])
+        self.assertEqual(ticket["legs"][0]["matchup"], "开拓者(客) VS 爵士(主)")
+        self.assertEqual(ticket["legs"][0]["shop_option"], "让分胜负：让分主胜")
+        self.assertEqual(games["games"][0]["picks"][0]["shop_option"], "大小分：小分")
         self.assertIn("不构成投注建议", summary["disclaimer"])
 
     def test_games_show_jc_timeline_and_injury_changes(self):
@@ -508,9 +526,13 @@ class PublicApiTests(unittest.TestCase):
                          fetch_espn=lambda d: sources.parse_espn(espn(line="UTAH -2.5")) if d == "2026-10-31" else [],
                          fetch_injuries=lambda: sources.parse_injuries(later))
         with self.at(23):
-            game = self.client.get("/api/lottery/games?sale_date=2026-10-31").json()["games"][0]
+            games_payload = self.client.get("/api/lottery/games?sale_date=2026-10-31").json()
+            game = games_payload["games"][0]
             health = self.client.get("/api/lottery/health").json()
             summary = self.client.get("/api/lottery/summary").json()
+        self.assertTrue(games_payload["tickets"][0]["line_changed"])
+        self.assertEqual(games_payload["tickets"][0]["legs"][0]["latest_line"], 2.5)
+        self.assertTrue(games_payload["tickets"][0]["sale_closed"])
         self.assertEqual(game["buy_end"], "2026-10-31T23:00:00+08:00")
         self.assertEqual((game["jc_line"], game["jc_latest"]["jc_line"]), (1.5, 2.5), "出单时与最新竞彩线并列")
         self.assertEqual([(s["source"], s["jc_line"], s["ref_line"]) for s in game["timeline"]],
