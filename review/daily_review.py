@@ -424,7 +424,7 @@ class DailyReviewer:
             performance=self._compute_performance_summary(
                 date, total_assets, initial_capital, benchmark_pnl_pct, trade_reviews
             ),
-            regime_attribution=self.compute_regime_attribution(),
+            regime_attribution=self.compute_regime_attribution(as_of=date),
             suggestions=suggestions,
         )
 
@@ -502,15 +502,21 @@ class DailyReviewer:
             logger.warning(f"区间绩效计算失败(非致命): {exc}")
             return {}
 
-    def compute_regime_attribution(self, days: int = 90) -> Dict:
+    def compute_regime_attribution(self, days: int = 90, as_of: str = "") -> Dict:
         """分市场环境胜率归因。
 
-        两个口径（均只统计近 N 天，缺 regime 的样本归入 unknown）：
+        两个口径（均只统计截至 as_of 近 N 天，缺 regime 的样本归入 unknown）：
         - trades_by_regime: 已平仓 SELL 交易的 pnl_pct；
         - candidates_by_regime: candidate_outcomes 反事实的 T+5 净收益。
         """
         attribution = {"trades_by_regime": {}, "candidates_by_regime": {}}
-        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        anchor = datetime.now()
+        if as_of:
+            try:
+                anchor = datetime.strptime(as_of[:10], "%Y-%m-%d")
+            except ValueError:
+                pass
+        cutoff = (anchor - timedelta(days=days)).strftime("%Y-%m-%d")
         try:
             from data.database import Database
             with Database(db_path=self.db_path) as db:

@@ -486,7 +486,8 @@ class StTradingTests(EngineTestBase):
 class AccountRejectionReasonTests(EngineTestBase):
     def test_account_rejection_reason_lands_on_order_and_in_next_round_feedback(self):
         engine = self.engine(self.decision([buy_action()]))
-        with patch("scheduler.market_calendar.get_market_status", return_value="午休"):
+        with patch.dict(os.environ, {"ALPHAPILOT_ALLOW_OFFSESSION_TRADE": "0"}), \
+                patch("scheduler.market_calendar.get_market_status", return_value="午休"):
             result = engine.run_round("scheduled", MON, decision_id="d1")
         self.assertEqual(result["orders"][0]["status"], "failed")
         order = engine.store.orders_of("d1")[0]
@@ -501,7 +502,8 @@ class AccountRejectionReasonTests(EngineTestBase):
         engine = self.engine(self.decision([buy_action(stop=9.5)]))
         engine.run_round("scheduled", MON, decision_id="b1")
         self.market.set_price("600001", 9.2)
-        with patch("scheduler.market_calendar.get_market_status", return_value="午休"):
+        with patch.dict(os.environ, {"ALPHAPILOT_ALLOW_OFFSESSION_TRADE": "0"}), \
+                patch("scheduler.market_calendar.get_market_status", return_value="午休"):
             engine.check_exit_plans(TUE)
         reason = engine.store.orders_of("exit:2026-12-22:600001:stop_loss")[0]["reason"]
         self.assertIn("退出计划 stop_loss：账户引擎拒绝成交：非交易时段(午休)", reason)
@@ -657,7 +659,8 @@ class ExitPlanTests(EngineTestBase):
     def test_failed_exit_is_retried_next_tick(self):
         engine = self.bought()
         self.market.set_price("600001", 9.2)
-        with patch("scheduler.market_calendar.get_market_status", return_value="午休"):
+        with patch.dict(os.environ, {"ALPHAPILOT_ALLOW_OFFSESSION_TRADE": "0"}), \
+                patch("scheduler.market_calendar.get_market_status", return_value="午休"):
             self.assertEqual(engine.check_exit_plans(TUE), [])                            # 账户闸门拒绝 → failed
         self.assertEqual(engine.store.orders_of("exit:2026-12-22:600001:stop_loss")[0]["status"], "failed")
         self.assertEqual(len(engine.check_exit_plans(TUE + timedelta(minutes=1))), 1)   # 下个 tick 重试成功
