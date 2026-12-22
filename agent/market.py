@@ -15,20 +15,14 @@ from data.quote_validation import validate_quote
 logger = logging.getLogger("agent.market")
 
 INDEX_SYMBOLS = {"hs300": "sh000300", "sse": "sh000001", "chinext": "sz399006"}
-UNIVERSE_SIZE = 300
 STALE_OK_SECONDS = 10 * 24 * 3600   # dry-run 盘外演练时放宽行情时效（只影响演练，不影响真实成交）
 
 
-def board_limits(code: str, name: str, prev_close: float) -> Tuple[Optional[float], Optional[float]]:
-    """涨跌停价，口径与 PaperAccount._validate_execution_quote 一致。"""
+def board_limits(code: str, prev_close: float) -> Tuple[Optional[float], Optional[float]]:
+    """涨跌停价，口径与 PaperAccount._validate_execution_quote 一致；主板 ST 自 2026-07-06 起也是 10%。"""
     if not prev_close or prev_close <= 0:
         return None, None
-    if code.startswith(("300", "301", "302", "688", "689")):
-        ratio = 0.20
-    elif str(name).upper().replace(" ", "").startswith(("ST", "*ST")):
-        ratio = 0.05
-    else:
-        ratio = 0.10
+    ratio = 0.20 if code.startswith(("300", "301", "302", "688", "689")) else 0.10
     return round(prev_close * (1 + ratio) + 1e-8, 2), round(prev_close * (1 - ratio) + 1e-8, 2)
 
 
@@ -46,7 +40,7 @@ class MarketData:
         self.adjusted_db = adjusted_db
         self.style_db = style_db
         self._history: Dict[str, dict] = {}
-        self._history_date: Optional[str] = None
+        self._history_date: Optional[str] = None   # 日线库最新日期；变化后股票池与历史特征一起失效
         self._universe: Optional[List[str]] = None
 
     # ── 行情 ────────────────────────────────────────────────────────
@@ -80,7 +74,7 @@ class MarketData:
 
     def _finish(self, row: dict, now) -> dict:
         price, prev = row["price"], row["close_prev"]
-        up, down = board_limits(row["code"], row["name"], prev)
+        up, down = board_limits(row["code"], prev)
         age = STALE_OK_SECONDS if self.allow_stale else 300
         check = validate_quote(row, expected_code=row["code"], now=now, max_age_seconds=age)
         row.update(up_limit=up, down_limit=down, quote_ok=bool(check.valid), quote_reason=check.reason or "",
@@ -113,26 +107,34 @@ class MarketData:
         from data import adjusted_daily
         return adjusted_daily
 
-    def liquid_universe(self, size: int = UNIVERSE_SIZE) -> List[str]:
-        """近 20 日均成交额前 size 的主板+创业板股票；读不到日线库返回空。缓存到进程结束。"""
-        if self._universe is not None:
-            return self._universe
-        ad = self._adjusted()
+    def _refresh_day(self):
+        """日线库有新交易日就清缓存：长驻进程跨日后必须用新的收盘数据。"""
         try:
-            with closing(ad.connect(self.adjusted_db, readonly=True)) as conn:
+            with closing(self._adjusted().connect(self.adjusted_db, readonly=True)) as conn:
                 last = conn.execute("SELECT MAX(date) FROM bars").fetchone()[0]
-                dates = [r[0] for r in conn.execute("SELECT DISTINCT date FROM bars WHERE date<=? ORDER BY date DESC LIMIT 20", (last,))]
-                rows = conn.execute("SELECT code, AVG(amount) a FROM bars WHERE date>=? AND date<=? GROUP BY code ORDER BY a DESC",
-                                    (dates[-1], dates[0])).fetchall()
-        except (FileNotFoundError, sqlite3.Error, TypeError, IndexError) as exc:
-            logger.warning("流动性股票池不可用: %s", type(exc).__name__)
-            self._universe = []
-            return self._universe
-        self._universe = [c for c, _ in rows if re.match(ad.ELIGIBLE_CODE, c)][:size]
-        return self._universe
+        except (FileNotFoundError, sqlite3.Error) as exc:
+            logger.warning("日线库不可用: %s", type(exc).__name__)
+            return
+        if last != self._history_date:
+            self._history_date, self._history, self._universe = last, {}, None
+
+    def universe(self) -> List[str]:
+        """日线库最新交易日有数据的全部主板+创业板股票；读不到日线库返回空（下次再试）。"""
+        self._refresh_day()
+        if self._universe is None and self._history_date:
+            ad = self._adjusted()
+            try:
+                with closing(ad.connect(self.adjusted_db, readonly=True)) as conn:
+                    rows = conn.execute("SELECT code FROM bars WHERE date=? ORDER BY code", (self._history_date,)).fetchall()
+            except (FileNotFoundError, sqlite3.Error) as exc:
+                logger.warning("全市场股票池不可用: %s", type(exc).__name__)
+                return []
+            self._universe = [c for c, in rows if re.match(ad.ELIGIBLE_CODE, c)]
+        return self._universe or []
 
     def history(self, codes: List[str]) -> Dict[str, dict]:
         """每只股票截至最近完成交易日的 ret5/ret20(%)、vol20(日波动%)、avg_amount20(元)。"""
+        self._refresh_day()
         missing = [c for c in dict.fromkeys(codes) if c not in self._history]
         if missing:
             self._load_history(missing)
@@ -189,14 +191,22 @@ class MarketData:
             return {}
         return {} if frame is None else {str(d)[:10]: float(c) for d, c in zip(frame["date"], frame["close"])}
 
-    # ── 候选来源 / 行业 / 情绪 ───────────────────────────────────────
-    def pool_candidates(self, today: str) -> Tuple[List[dict], dict]:
-        from strategy.style_candidates import load_style_candidates
+    # ── 基本面 / 行业 / 情绪 ─────────────────────────────────────────
+    def fundamentals(self) -> Dict[str, dict]:
+        """最新一日估值与财报：{code: {pe, pb, roe, np_yoy}}；只覆盖部分股票，读不到返回空。
+        不提供规则账户的多因子分：实测模型会一律按它排序，选股又收敛回规则风格池。"""
+        from strategy.style_shadow import STYLE_SHADOW_DB
+        out: Dict[str, dict] = {}
         try:
-            return load_style_candidates(today, db_path=self.style_db)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("风格池读取失败: %s", type(exc).__name__)
-            return [], {"fresh": False, "refresh_error": type(exc).__name__}
+            with closing(sqlite3.connect(f"file:{self.style_db or STYLE_SHADOW_DB}?mode=ro", uri=True, timeout=10)) as conn:
+                for keys, sql in (
+                        (("pe", "pb"), "SELECT code, pe_ttm, pb_mrq FROM valuations WHERE date=(SELECT MAX(date) FROM valuations)"),
+                        (("roe", "np_yoy"), "SELECT code, roe, np_yoy FROM fundamentals")):
+                    for code, *values in conn.execute(sql):
+                        out.setdefault(code, {}).update(zip(keys, values))
+        except sqlite3.Error as exc:
+            logger.warning("基本面数据不可用: %s", type(exc).__name__)
+        return out
 
     def industries(self, codes: List[str]) -> Dict[str, str]:
         from data.industry_map import load_industry_map   # 缓存缺失/损坏时返回空表：行业未知视为不受限

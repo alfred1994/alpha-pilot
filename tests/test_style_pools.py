@@ -170,6 +170,30 @@ class ShadowRunTests(unittest.TestCase):
         self.assertEqual(ss.latest_report(datetime(2026, 5, 6)), "2026-1")
         self.assertEqual(ss.latest_report(datetime(2026, 3, 1)), "2025-4")
 
+    def test_run_daily_also_covers_stocks_outside_style_universe(self):
+        panel = synthetic_panel()
+        panel["amount"].iloc[:, 40:] = 1e6            # 后 20 只流动性不足，不在风格股票池
+        requested = []
+
+        class Client:
+            available = True
+
+            def get_valuations(self, codes):
+                requested.append(list(codes))
+                return {"item": [{"ticker": c, "name": "股", "pe_ttm": 10, "pb_mrq": 1} for c in codes]}
+
+            def get_indicators(self, code, report):
+                return {"abilities": [{"indicators": [{"index_id": "index_weighted_avg_roe", "value": "12.5"}]}]}
+        with tempfile.TemporaryDirectory() as folder:
+            db = os.path.join(folder, "s.db")
+            summary = ss.run_daily(panel=panel, db_path=db, main_db=os.path.join(folder, "none.db"), client=Client(), now=datetime(2025, 8, 1))
+            self.assertEqual(summary["status"], "ok")
+            with closing(ss.connect(db)) as conn:
+                for table in ("valuations", "fundamentals"):
+                    self.assertEqual({r[0] for r in conn.execute(f"SELECT code FROM {table}")}, set(panel["close"].columns))
+        flat = [c for batch in requested for c in batch]
+        self.assertEqual(len(flat), len(set(flat)))
+
     def test_fundamental_refresh_respects_budget_and_priority(self):
         class Client:
             available = True

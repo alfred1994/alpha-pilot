@@ -11,7 +11,7 @@ import re
 from typing import Callable, Dict, Optional
 
 from agent import llm as llm_mod
-from agent import observation
+from agent import observation, screen
 from agent.guardrails import Fees, GuardCtx, evaluate, plan_of
 from agent.market import MarketData
 from agent.settings import AgentSettings
@@ -154,12 +154,14 @@ class AgentEngine:
         s, store, account = self.settings, self.store, self.account
         obs = observation.build(s, self.market, account, store, now=now, trigger=trigger, session=session,
                                 fees=self.fees, persist=not self.dry_run)
+        screen_usage, screen_ms = self._screen(obs)
         prompt = observation.render(obs.data) + "\n\n" + llm_mod.OUTPUT_SPEC
         store.update_decision(decision_id, obs_hash=obs.digest, obs_snapshot=obs.data, model=s.model)
         res = self.llm(llm_mod.SYSTEM_PROMPT, prompt, model=s.model, timeout=s.llm_timeout, max_tokens=s.llm_max_tokens)
-        usage = res.get("usage") or {}
+        usage = {k: ((res.get("usage") or {}).get(k) or 0) + (screen_usage.get(k) or 0) for k in ("prompt_tokens", "completion_tokens")}
+        latency_ms = (res.get("latency_ms") or 0) + screen_ms          # 筛选 + 决策两次调用合计
         store.update_decision(decision_id, raw_response=res.get("content"), model=res.get("model") or s.model,
-                              latency_ms=res.get("latency_ms"), prompt_tokens=usage.get("prompt_tokens"),
+                              latency_ms=latency_ms, prompt_tokens=usage.get("prompt_tokens"),
                               completion_tokens=usage.get("completion_tokens"))
         parsed, dropped = llm_mod.parse_decision(res.get("content"))
         if parsed is None:
@@ -206,7 +208,19 @@ class AgentEngine:
         }
         store.update_decision(decision_id, status="done", parsed=parsed, guard_result=result)
         return {"decision_id": decision_id, "status": "done", "prompt": prompt, "raw_response": res.get("content"),
-                "latency_ms": res.get("latency_ms"), "usage": usage, **result}
+                "latency_ms": latency_ms, "usage": usage, "screen": obs.data["screen"], **result}
+
+    def _screen(self, obs) -> tuple:
+        """第一步调用：模型自己定筛选条件，在全市场执行后写入 obs.data；失败用中性默认筛选，不影响本轮决策。"""
+        s = self.settings
+        res = self.llm(llm_mod.SYSTEM_PROMPT, observation.render(obs.data) + "\n\n" + screen.SCREEN_SPEC, model=s.model,
+                       timeout=min(s.llm_timeout, 60), max_tokens=s.llm_max_tokens)
+        screens, codes, dropped = screen.parse_screens(res.get("content"))
+        obs.data["candidates"], meta = screen.select(obs.rows, screens, codes, s.candidate_cap)
+        obs.data["screen"] = {**meta, "dropped": dropped, "error": res.get("error")}
+        if meta["fallback"]:
+            logger.warning("模型筛选无可用结果，使用默认筛选: %s", res.get("error") or dropped or "零命中")
+        return res.get("usage") or {}, res.get("latency_ms") or 0
 
     def _execute(self, decision_id: str, order, quotes: Dict[str, dict], prices: Dict[str, float], now, today: str) -> str:
         store, account = self.store, self.account

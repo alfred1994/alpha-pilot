@@ -15,10 +15,10 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent import llm as llm_mod
-from agent import observation, runner
+from agent import observation, runner, screen
 from agent.engine import AgentEngine, _account_call, assert_paper_mode
 from agent.guardrails import Fees, GuardCtx, evaluate
-from agent.market import board_limits
+from agent.market import MarketData, board_limits
 from agent.settings import AgentSettings
 from agent.store import AgentStore
 from data.quote_validation import BEIJING_TZ
@@ -33,7 +33,7 @@ def settings_for(directory, **env):
 
 
 def quote(code, name="测试股", price=10.0, prev=10.0, volume=1e5, amount=5e8, ok=True):
-    up, down = board_limits(code, name, prev)
+    up, down = board_limits(code, prev)
     return {"code": code, "name": name, "price": price, "close_prev": prev, "open": prev, "high": max(price, prev), "low": min(price, prev),
             "volume": volume, "amount": amount, "up_limit": up, "down_limit": down, "quote_ok": ok, "quote_reason": "" if ok else "过期",
             "change_pct": (price / prev - 1) * 100,
@@ -41,16 +41,15 @@ def quote(code, name="测试股", price=10.0, prev=10.0, volume=1e5, amount=5e8,
 
 
 class FakeMarket:
-    def __init__(self, quotes, industries=None, pool=None, avg_amount=5e8):
+    def __init__(self, quotes, industries=None, avg_amount=5e8):
         self.q = {q["code"]: q for q in quotes}
         self.ind = industries or {}
-        self.pool = pool or []
         self.avg_amount = avg_amount
         self.hs300 = 4000.0
 
     def set_price(self, code, price):
         q = self.q[code]
-        up, down = board_limits(code, q["name"], q["close_prev"])
+        up, down = board_limits(code, q["close_prev"])
         q.update(price=price, change_pct=(price / q["close_prev"] - 1) * 100, up_limit=up, down_limit=down,
                  timestamp=datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S"))
 
@@ -61,15 +60,15 @@ class FakeMarket:
         return {"hs300": {"price": self.hs300, "change_pct": 0.3}, "sse": {"price": 3300.0, "change_pct": 0.1},
                 "chinext": {"price": 2100.0, "change_pct": -0.2}}
 
-    def liquid_universe(self, size=300):
+    def universe(self):
         return list(self.q)
 
     def history(self, codes):
         return {c: {"ret5": 1.0, "ret20": 2.0, "vol20": 1.5, "avg_amount20": self.avg_amount, "last_date": "2026-12-18"}
                 for c in codes if c in self.q}
 
-    def pool_candidates(self, today):
-        return self.pool, {"fresh": bool(self.pool), "pool_date": "2026-12-18", "refresh_error": ""}
+    def fundamentals(self):
+        return {}
 
     def industries(self, codes):
         return {c: self.ind[c] for c in codes if c in self.ind}
@@ -216,9 +215,11 @@ class GuardrailTests(unittest.TestCase):
         ctx = make_ctx()
         ctx.info["688001"] = {**quote("688001"), "avg_amount20": 5e8}
         self.assertIn("不在可交易范围", self.only_reason(self.run_buy(ctx, code="688001")))
-        ctx.info["600001"] = {**quote("600001", name="*ST测试"), "avg_amount20": 5e8}
-        self.assertIn("ST", self.only_reason(self.run_buy(ctx)))
-        ctx.info["600001"] = {**quote("600001"), "avg_amount20": 5e7}
+        ctx.info["600001"] = {**quote("600001", name="退市测试"), "avg_amount20": 5e8}
+        self.assertIn("退市整理", self.only_reason(self.run_buy(ctx)))
+        ctx.info["600001"] = {**quote("600001", name="*ST测试", price=10.6), "avg_amount20": 5e8}
+        self.assertEqual(len(self.run_buy(ctx).orders), 1)                                # ST 可买，+6% 不是涨停
+        ctx.info["600001"] = {**quote("600001"), "avg_amount20": 1e7}
         self.assertIn("流动性", self.only_reason(self.run_buy(ctx)))
         ctx.info["600001"] = {**quote("600001"), "avg_amount20": None}
         self.assertIn("流动性", self.only_reason(self.run_buy(ctx)))
@@ -368,7 +369,7 @@ class RoundTests(EngineTestBase):
         self.assertEqual((plan["stop_loss"], plan["take_profit"], plan["horizon_days"]), (9.0, 12.0, 5))
         row = engine.store.get_decision("d1")
         self.assertEqual(row["status"], "done")
-        self.assertEqual((row["model"], row["prompt_tokens"], row["completion_tokens"]), ("fake-model", 100, 20))
+        self.assertEqual((row["model"], row["prompt_tokens"], row["completion_tokens"]), ("fake-model", 200, 40))   # 筛选+决策两次调用
         self.assertTrue(row["obs_hash"] and json.loads(row["obs_snapshot"])["account"]["total_assets"])
         self.assertIn("SYSTEM", self.llm.calls[0]["system"].upper() + "SYSTEM")
         self.assertIn("总资产", self.llm.calls[0]["user"])
@@ -379,7 +380,7 @@ class RoundTests(EngineTestBase):
         cash_after = engine.account.cash
         second = engine.run_round("scheduled", MON, decision_id="slot-1")
         self.assertEqual((first["status"], second["status"]), ("done", "skipped"))
-        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(len(self.llm.calls), 2)                                         # 一轮 = 筛选 + 决策
         self.assertEqual(engine.account.cash, cash_after)
         # 进程重启：新引擎读同一个库，同一 decision_id 依然不会重复下单
         again = AgentEngine(self.settings, market=self.market, llm=fake_llm(self.decision([buy_action()])))
@@ -468,6 +469,18 @@ class RoundTests(EngineTestBase):
         self.assertEqual(next_day["orders"][0]["status"], "filled", next_day)
         self.assertNotIn("600001", engine.account.positions)
         self.assertEqual(engine.store.plans(), {})
+
+
+class StTradingTests(EngineTestBase):
+    def test_st_buys_and_stop_loss_beyond_five_percent_fill(self):
+        """主板 ST 涨跌幅为 10%：跌 6% 不是跌停，止损必须能成交（账户引擎与护栏同口径）。"""
+        self.market = FakeMarket([quote("600001", "*ST甲")])
+        engine = self.engine(self.decision([buy_action(stop=9.5)]))
+        self.assertEqual(engine.run_round("scheduled", MON, decision_id="st")["orders"][0]["status"], "filled")
+        self.market.set_price("600001", 9.4)
+        for key in ("up_limit", "down_limit"):
+            self.market.q["600001"][key] = None          # 走账户引擎自己的涨跌停推算
+        self.assertEqual(engine.check_exit_plans(TUE)[0]["kind"], "stop_loss")
 
 
 class AccountRejectionReasonTests(EngineTestBase):
@@ -704,25 +717,45 @@ class RecoveryAndSnapshotTests(EngineTestBase):
 
 
 class ObservationTests(EngineTestBase):
-    def test_candidate_cap_and_sections(self):
-        quotes = [quote(f"6{i:05d}", f"股{i}", price=10 + i * 0.01, prev=10.0) for i in range(1, 121)]
-        pool = [{"code": f"6{i:05d}", "name": f"股{i}", "styles": ["oversold_rebound"], "pool_ranks": {"oversold_rebound": i},
-                 "factor_score": 90 - i * 0.1, "detail": {}} for i in range(1, 81)]
-        self.market = FakeMarket(quotes, pool=pool)
-        engine = self.engine(self.decision([]))
+    def test_model_screens_whole_market_and_sections(self):
+        quotes = [quote(f"6{i:05d}", f"股{i}", price=10 + i * 0.001, prev=10.0) for i in range(1, 501)]
+        self.market = FakeMarket(quotes, industries={q["code"]: "C27医药制造业" for q in quotes[:20]})
+
+        def reply(prompt):
+            if "【本步任务：选股筛选】" in prompt:
+                return {"screens": [{"name": "微涨医药", "where": [["chg_pct", "<", 0.1]], "industry": "医药", "sort": "chg_pct", "desc": False, "limit": 5}],
+                        "codes": ["600250", "999999"]}
+            return self.decision([buy_action("600003", weight=0.1)])
+        engine = self.engine(reply)
         engine.store._run("INSERT INTO agent_playbook (agent_id, created, text, falsification, status) VALUES (?,?,?,?,'active')",
                           (engine.settings.agent_id, "t", "放量冲高不追", "连续3次亏损则作废"))
-        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="scheduled",
-                                session="盘中", fees=engine.fees)
-        self.assertLessEqual(len(obs.data["candidates"]), 40)
-        self.assertGreater(len([c for c in obs.data["candidates"] if c["src"] == "涨跌幅榜"]), 0)
-        text = observation.render(obs.data)
-        for section in ("【规则与护栏】", "【账户】", "【持仓】", "【大盘】", "【候选清单】", "放量冲高不追"):
-            self.assertIn(section, text)
-        self.assertIn("T+1", text)
-        self.assertLess(len(text), 20000)
-        self.assertEqual(obs.digest, observation.build(self.settings, self.market, engine.account, engine.store, now=MON,
-                                                       trigger="scheduled", session="盘中", fees=engine.fees).digest)
+        result = engine.run_round("scheduled", MON, decision_id="s1")
+        self.assertEqual(result["orders"][0]["status"], "filled", result)
+        screening, deciding = (c["user"] for c in self.llm.calls)
+        self.assertIn("C27医药制造业", screening)
+        self.assertNotIn("【候选清单】", screening)
+        for section in ("【规则与护栏】", "【账户】", "【持仓】", "【大盘】", "【候选清单】由你自己的筛选条件产生", "放量冲高不追", "T+1",
+                        "还有6个定时决策时段", "剩余可开仓6次", "999999"):
+            self.assertIn(section, deciding)
+        data = json.loads(engine.store.get_decision("s1")["obs_snapshot"])
+        self.assertEqual([c["code"] for c in data["candidates"]], ["600250", "600001", "600002", "600003", "600004", "600005"])
+        self.assertEqual((data["screen"]["universe"], data["screen"]["screens"][0]["matched"], data["screen"]["fallback"]), (500, 9, False))
+
+    def test_bad_screening_falls_back_to_neutral_screens_and_still_decides(self):
+        def reply(prompt):
+            return "不是JSON" if "【本步任务：选股筛选】" in prompt else self.decision([buy_action()])
+        engine = self.engine(reply)
+        self.assertEqual(engine.run_round("scheduled", MON, decision_id="s1")["orders"][0]["status"], "filled")
+        self.assertIn("系统的中性默认筛选", self.llm.calls[-1]["user"])
+
+    def test_untradable_stocks_are_not_offered(self):
+        self.market = FakeMarket([quote("600001"), quote("600002", "退市乙"), quote("600003", "*ST丙")])
+        engine = self.engine(self.decision([]))
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="x", session="盘中", fees=engine.fees)
+        self.assertEqual({c: r["st"] for c, r in obs.rows.items()}, {"600001": 0, "600003": 1})
+        self.market.avg_amount = 1e7
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="x", session="盘中", fees=engine.fees)
+        self.assertEqual(obs.rows, {})
 
     def test_holdings_show_own_plan_and_t1_state(self):
         engine = self.engine(self.decision([buy_action()]))
@@ -734,6 +767,52 @@ class ObservationTests(EngineTestBase):
         text = observation.render(obs.data)
         self.assertIn("T+1锁定", text)
         self.assertIn("你的计划", text)
+
+
+class ScreenTests(unittest.TestCase):
+    ROWS = {f"60000{i}": {"code": f"60000{i}", "industry": "", "ret20": float(i), "pe": None if i == 9 else 10.0 + i} for i in range(1, 10)}
+
+    def test_invalid_parts_are_dropped_not_guessed(self):
+        raw = json.dumps({"screens": [
+            {"where": [["ret20", ">", 1]], "sort": "ret20", "limit": 999}, {"where": [["__class__", ">", 1]]}, {"where": [["pe", "in", 1]]},
+            {"where": 5}, {"where": [["pe", "<", "NaN"]]}, {"sort": "nope"}, {"where": []}], "codes": ["600001", "x", 7]})
+        screens, codes, dropped = screen.parse_screens(raw)
+        self.assertEqual((len(screens), screens[0]["limit"], codes, len(dropped)), (1, screen.MAX_PER_SCREEN, ["600001"], 5))
+        rows = {"600001": {"code": "600001", "st": 0, "ret20": 1.0}, "600002": {"code": "600002", "st": 1, "ret20": 2.0}}
+        screens, _, _ = screen.parse_screens('{"screens": [{"where": [["st", "=", 0]], "sort": "ret20"}]}')
+        self.assertEqual([r["code"] for r in screen.select(rows, screens, [], 9)[0]], ["600001"])
+        for bad in (None, "", "[1]", "{", '{"screens": 3, "codes": 4}'):
+            self.assertEqual(screen.parse_screens(bad)[:2], ([], []))
+
+    def test_missing_values_excluded_and_cap_shared_between_screens(self):
+        base = {"industry": "", "desc": True, "limit": 5}
+        screens = [{**base, "name": "强势", "where": [], "sort": "ret20"}, {**base, "name": "低估", "where": [["pe", "<", 100]], "sort": "pe", "desc": False}]
+        rows, meta = screen.select(self.ROWS, screens, [], 4)
+        self.assertEqual([r["code"] for r in rows], ["600009", "600001", "600008", "600002"])      # 两组轮流取
+        self.assertEqual([s["matched"] for s in meta["screens"]], [9, 8])                          # 无 PE 的不参与
+
+
+class MarketDayRolloverTests(unittest.TestCase):
+    def test_new_trading_day_invalidates_cached_history_and_universe(self):
+        from data import adjusted_daily
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "adj.db")
+
+            def add(code, days):
+                conn = adjusted_daily.connect(path)
+                conn.executemany("INSERT INTO bars (code,date,open,high,low,close,volume,amount,ref,ret,factor) VALUES (?,?,?,?,?,?,1,3e7,1,0,1)",
+                                 [(code, d, p, p, p, p) for d, p in days])
+                conn.commit()
+                conn.close()
+            start = datetime(2026, 11, 20)
+            add("600001", [((start + timedelta(days=i)).strftime("%Y-%m-%d"), 10.0) for i in range(25)])
+            market = MarketData(adjusted_db=path)
+            self.assertEqual(market.universe(), ["600001"])
+            self.assertAlmostEqual(market.history(["600001"])["600001"]["ret5"], 0.0)
+            add("600001", [("2026-12-21", 11.0)])
+            add("600002", [("2026-12-21", 5.0)])
+            self.assertAlmostEqual(market.history(["600001"])["600001"]["ret5"], 10.0)
+            self.assertEqual(market.universe(), ["600001", "600002"])
 
 
 class RunnerTests(EngineTestBase):
@@ -749,7 +828,7 @@ class RunnerTests(EngineTestBase):
         self.assertIsNone(runner.due_slot(datetime(2026, 12, 21, 9, 56), self.settings, engine.store))   # 超出宽限期
         out = runner.tick(engine, now)
         self.assertEqual(out["decision"]["status"], "done")
-        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(len(self.llm.calls), 2)   # 一轮 = 筛选 + 决策
         self.assertIsNone(runner.due_slot(now, self.settings, engine.store))
         restarted = AgentEngine(self.settings, market=self.market, llm=fake_llm(self.decision([])))
         self.assertIsNone(runner.tick(restarted, datetime(2026, 12, 21, 9, 50))["decision"])           # 不重复决策
@@ -818,7 +897,7 @@ class RunnerTests(EngineTestBase):
             result = runner.run_loop(self.settings, engine=engine, clock=lambda: next(times), sleep=sleeps.append, max_loops=3)
         self.assertEqual(result["loops"], 3)
         self.assertEqual(sleeps, [60, 30, 30])
-        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(len(self.llm.calls), 2)   # 一轮 = 筛选 + 决策
         self.assertTrue(engine.store.has_snapshot("2026-12-21"))
         self.assertFalse(os.path.exists(os.path.join(self.settings.state_dir, "agent.lock")))
 

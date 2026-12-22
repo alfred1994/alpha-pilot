@@ -426,6 +426,14 @@ class IndustryMapTest(unittest.TestCase):
             self.assertEqual({k: now[k] for k in before}, before)
             self.assertNotIn("600036", now)  # 没拿到的留空（按未知处理），等下次补
 
+    def test_large_backfill_keeps_finished_batches_when_a_later_batch_fails(self):
+        from data import industry_map
+        results = [{"data": self.rows(("600000", self.BANK))}, None]
+        with tempfile.TemporaryDirectory() as folder, patch.object(industry_map, "CHUNK", 1):
+            path = os.path.join(folder, "industry_map.json")
+            self.assertEqual(industry_map.refresh_industry_map(["600000", "600001", "600002"], path, fetch=lambda c: results.pop(0)), 1)
+            self.assertEqual(industry_map.load_industry_map(path), {"600000": self.BANK})
+
     def test_worker_relogins_after_session_drop_and_returns_partial_on_deadline(self):
         from data import history
 

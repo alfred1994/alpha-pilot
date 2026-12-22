@@ -65,9 +65,9 @@ class GuardResult:
     alerts: List[dict] = field(default_factory=list)
 
 
-def is_st(name: str) -> bool:
-    text = str(name or "").upper().replace(" ", "")
-    return text.startswith(("ST", "*ST", "S*ST", "SST")) or "退" in text
+def is_delisting(name: str) -> bool:
+    """退市整理期股票（名称带“退”）。ST/*ST 允许买入，风险由模型自己判断。"""
+    return "退" in str(name or "")
 
 
 def _num(value):
@@ -227,8 +227,8 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
     if problem:
         return reject(problem)
     name = info.get("name") or code
-    if is_st(name):
-        return reject(f"{name} 为ST/退市风险股，不允许买入")
+    if is_delisting(name):
+        return reject(f"{name} 处于退市整理期，不允许买入")
     price = float(info["price"])
     if info.get("up_limit") and price >= float(info["up_limit"]) - LIMIT_EPS:
         return reject(f"已在涨停价{float(info['up_limit']):.2f}，无法买入")

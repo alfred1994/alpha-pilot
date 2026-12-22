@@ -292,6 +292,14 @@ def run_daily(*, date: str = None, client=None, adjusted_db: str = None, db_path
         conn.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)",
                      (asof, now.isoformat(timespec="seconds"), json.dumps(summary, ensure_ascii=False)))
         conn.commit()
+        if fetch_external and client is not None and getattr(client, "available", False):
+            # 风格池已落库后再补其余股票的估值/财报（AI 账户全市场选股用），失败或超时不影响风格池
+            traded = panel["close"].loc[asof].dropna().index
+            rest = sorted(set(traded) - set(universe.columns[universe.loc[asof].fillna(False).astype(bool)]))
+            external["valuations_rest"] = refresh_valuations(conn, client, rest, asof)
+            conn.commit()
+            external["fundamentals_rest"] = refresh_fundamentals(conn, client, rest, now, INDICATOR_BUDGET - external["fundamentals"])
+            conn.commit()
     return summary
 
 

@@ -35,7 +35,7 @@ class AgentSettings:
     max_exposure: float = 1.00     # 总持仓市值占总资产上限
     max_industry: float = 0.40     # 单行业占总资产上限
     max_positions: int = 10
-    min_amount: float = 1e8        # 20 日均成交额下限（元）
+    min_amount: float = 2e7        # 20 日均成交额下限（元）；单笔最多约 2 万元，占比 ≤0.1%
     min_order_value: float = 5_000.0
     max_buys_per_day: int = 6
     max_turnover: float = 0.60     # 当日累计买入额 / 总资产
@@ -50,7 +50,7 @@ class AgentSettings:
     trigger_index_pct: float = 1.0
     trigger_holding_pct: float = 4.0
     # 观察与模型
-    candidate_cap: int = 40
+    candidate_cap: int = 60
     recent_decisions: int = 5
     llm_timeout: int = 120
     llm_max_tokens: int = 4000
@@ -74,7 +74,7 @@ class AgentSettings:
             max_exposure=_float(env, "AGENT_MAX_EXPOSURE", 1.00),
             max_industry=_float(env, "AGENT_MAX_INDUSTRY", 0.40),
             max_positions=_int(env, "AGENT_MAX_POSITIONS", 10),
-            min_amount=_float(env, "AGENT_MIN_AMOUNT", 1e8),
+            min_amount=_float(env, "AGENT_MIN_AMOUNT", 2e7),
             min_order_value=_float(env, "AGENT_MIN_ORDER_VALUE", 5_000),
             max_buys_per_day=_int(env, "AGENT_MAX_BUYS_PER_DAY", 6),
             max_turnover=_float(env, "AGENT_MAX_TURNOVER", 0.60),
@@ -87,7 +87,7 @@ class AgentSettings:
             debounce_minutes=_int(env, "AGENT_DEBOUNCE_MIN", 10),
             trigger_index_pct=_float(env, "AGENT_TRIGGER_INDEX_PCT", 1.0),
             trigger_holding_pct=_float(env, "AGENT_TRIGGER_HOLDING_PCT", 4.0),
-            candidate_cap=_int(env, "AGENT_CANDIDATE_CAP", 40),
+            candidate_cap=_int(env, "AGENT_CANDIDATE_CAP", 60),
             recent_decisions=_int(env, "AGENT_RECENT_DECISIONS", 5),
             llm_timeout=_int(env, "AGENT_LLM_TIMEOUT", 120),
             llm_max_tokens=_int(env, "AGENT_LLM_MAX_TOKENS", 4000),

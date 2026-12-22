@@ -279,10 +279,8 @@ class PaperAccount:
                 ratio = 0.20
             elif code.startswith(("4", "8", "92")):
                 ratio = 0.30
-            elif str(name).upper().startswith(("ST", "*ST")):
-                ratio = 0.05
             else:
-                ratio = 0.10
+                ratio = 0.10   # 主板 ST 自 2026-07-06 起涨跌幅也是 10%
             limit = round(previous * (1 + ratio if side == "BUY" else 1 - ratio) + 1e-8, 2)
         fill_price = self._execution_price(price, side, "paper")
         at_limit = fill_price >= limit - 0.005 if side == "BUY" else fill_price <= limit + 0.005
