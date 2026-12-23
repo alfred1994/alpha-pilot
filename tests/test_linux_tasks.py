@@ -268,6 +268,7 @@ def main():
             systemd_query_func=fake_systemd_query,
         )
         assert_true(not any(i.severity == "critical" for i in status_items), "Linux无人值守巡检无critical")
+        assert_true(not any(i.name == "日志:AI-Agent" for i in status_items), "默认未启用且无ai_agent.log时不额外巡检AI-Agent")
         assert_true(any(i.name == "systemd状态:alpha-pilot-test-auto.service" and i.ok for i in status_items), "巡检识别Auto systemd服务")
         assert_true(any(i.name == "systemd状态:alpha-pilot-test-auto-restart.timer" and i.ok for i in status_items), "巡检识别Auto-Restart timer")
         assert_true(any(i.name == "systemd状态:alpha-pilot-test-pooled-ml.timer" and i.ok for i in status_items), "巡检识别pooled ML timer")
@@ -280,6 +281,28 @@ def main():
             ),
             "巡检把无END的Auto日志识别为长驻运行中",
         )
+
+        # 存在 ai_agent.log 时，自动纳入 AI-Agent 长驻日志与脚本/unit 检查
+        with open(os.path.join(log_dir, "ai_agent.log"), "w", encoding="utf-8") as f:
+            f.write("===== 2026-06-09 08:50:00 START --ai-agent =====\n")
+            f.write("AI交易员运行中\n")
+        agent_status_items = run_linux_unattended_status(
+            project_dir=temp_dir,
+            output_dir=temp_dir,
+            service_prefix="alpha-pilot-test",
+            systemd_query_func=fake_systemd_query,
+        )
+        assert_true(
+            any(
+                i.name == "日志:AI-Agent"
+                and i.ok
+                and "长驻--ai-agent日志形态" in i.detail
+                for i in agent_status_items
+            ),
+            "存在ai_agent.log时把无END的AI-Agent日志识别为长驻运行中",
+        )
+        assert_true(any(i.name == "脚本:run_ai_agent" and i.ok for i in agent_status_items), "巡检检查run_ai_agent脚本")
+        assert_true(any(i.name == "systemd:agent_service" and i.ok for i in agent_status_items), "巡检检查agent_service单元")
 
         print("Ubuntu/Hermes无人值守任务脚本测试通过")
     finally:

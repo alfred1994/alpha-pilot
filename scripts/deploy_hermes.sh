@@ -251,6 +251,11 @@ restart_user_units() {
       log "skip missing user unit: $unit"
     fi
   done
+
+  if systemctl --user is-active --quiet alpha-pilot-agent.service 2>/dev/null; then
+    log "restart active opt-in unit: alpha-pilot-agent.service"
+    systemctl --user restart alpha-pilot-agent.service
+  fi
 }
 
 restart_system_units() {
@@ -386,7 +391,7 @@ log "install python dependencies"
   -r requirements.txt
 
 log "compile python modules"
-"$VENV_PY" -m compileall -q main.py config.py data execution review risk scheduler signals strategy web
+"$VENV_PY" -m compileall -q main.py config.py agent data execution review risk scheduler signals strategy web
 
 if [ "$RUN_INSTALL_SYSTEMD" = "true" ]; then
   log "regenerate linux tasks"

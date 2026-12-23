@@ -34,6 +34,8 @@ OUTPUT_SPEC = """【输出格式】只返回一个 JSON 对象（json）：
      "invalidation": "逻辑失效条件，60字内",
      "horizon_days": 预期持有交易日数,
      "confidence": 0到1,
+     "setup": "战法标签，15字内，如超跌缩量企稳",
+     "playbook_ids": [本次参考的经验#编号整数，无则[]],
      "thesis": "理由，120字内"}
   ],
   "plan": "接下来的计划与观察点，100字内"
@@ -123,11 +125,21 @@ def parse_decision(raw: Optional[str]) -> Tuple[Optional[dict], List[str]]:
             continue
         horizon = _number(item.get("horizon_days"))
         confidence = _number(item.get("confidence"))
+        pids: List[int] = []
+        raw_pids = item.get("playbook_ids")
+        if isinstance(raw_pids, list):
+            for p in raw_pids:
+                if isinstance(p, bool) or not isinstance(p, int) or p <= 0 or p in pids:
+                    continue
+                pids.append(p)
+                if len(pids) >= 5:
+                    break
         actions.append({
             "code": match.group(1), "action": side,
             "target_weight": _number(item.get("target_weight")), "shares_pct": _number(item.get("shares_pct")),
             "stop_loss_price": _number(item.get("stop_loss_price")), "take_profit_price": _number(item.get("take_profit_price")),
             "invalidation": _clean(item.get("invalidation"), 120), "thesis": _clean(item.get("thesis"), 240),
+            "setup": _clean(item.get("setup"), 20), "playbook_ids": pids,
             "horizon_days": int(min(max(horizon, 1), 250)) if horizon else None,
             "confidence": min(max(confidence, 0.0), 1.0) if confidence is not None else None,
         })

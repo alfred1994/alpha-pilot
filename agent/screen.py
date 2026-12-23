@@ -11,6 +11,7 @@ from agent.llm import _clean, _number
 
 FIELDS = {
     "price": "现价(元)", "chg_pct": "今日涨跌%", "ret5": "5日涨幅%", "ret20": "20日涨幅%", "vol20": "20日日波动%",
+    "pos60": "60日价格分位0-100", "ma20_bias": "距20日均线%", "atr_pct": "14日ATR波幅%", "amt_ratio": "今日额/20日均额比",
     "amount_yi": "今日成交额(亿)", "avg_amount20_yi": "20日均成交额(亿)", "pe": "市盈率TTM", "pb": "市净率",
     "roe": "净资产收益率%", "np_yoy": "净利润同比%", "st": "是否ST(1是0否)",
 }

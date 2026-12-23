@@ -125,10 +125,26 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(parsed["actions"]), 1)
         action = parsed["actions"][0]
         self.assertEqual(set(action), {"code", "action", "target_weight", "shares_pct", "stop_loss_price", "take_profit_price",
-                                       "invalidation", "thesis", "horizon_days", "confidence"})
+                                       "invalidation", "thesis", "setup", "playbook_ids", "horizon_days", "confidence"})
         self.assertLessEqual(len(action["thesis"]), 240)
+        self.assertEqual((action["setup"], action["playbook_ids"]), ("", []))
         self.assertNotIn("\x00", parsed["market_view"])
         self.assertEqual(len(dropped), 4)
+
+    def test_setup_and_playbook_ids_sanitisation(self):
+        raw = json.dumps({"actions": [
+            {"code": "600001", "action": "buy", "target_weight": 0.1,
+             "setup": "超跌\x00缩量企稳" + "长" * 30,
+             "playbook_ids": [True, False, 0, -2, 3.0, "4", 7, 2, 7, 5, 6, 8, 9]},
+            {"code": "600002", "action": "buy", "target_weight": 0.1, "playbook_ids": "1,2"},
+        ]}, ensure_ascii=False)
+        parsed, dropped = llm_mod.parse_decision(raw)
+        self.assertEqual(dropped, [])
+        a1, a2 = parsed["actions"]
+        self.assertLessEqual(len(a1["setup"]), 20)
+        self.assertNotIn("\x00", a1["setup"])
+        self.assertEqual(a1["playbook_ids"], [7, 2, 5, 6, 8])
+        self.assertEqual(a2["playbook_ids"], [])
 
     def test_action_cap(self):
         raw = json.dumps({"actions": [{"code": f"6000{i:02d}", "action": "hold"} for i in range(40)]})
@@ -299,6 +315,30 @@ class GuardrailTests(unittest.TestCase):
         result = evaluate(actions, make_ctx(holdings=held), self.limits)
         self.assertEqual(list(result.plan_updates), ["600001"])
         self.assertEqual(result.orders, [])
+
+    def test_same_round_sell_then_buy_deducts_sell_fees_from_cash_budget(self):
+        fees = Fees(commission_rate=0.001, min_commission=5.0, stamp_tax_rate=0.001, slippage_rate=0.002)
+        held = {"600002": {"shares": 1000, "sellable": 1000, "price": 10.0, "industry": "银行"}}
+        ctx = make_ctx(cash=0.0, holdings=held, total_assets=10000.0, day_open_equity=10000.0,
+                       peak_equity=10000.0, fees=fees)
+        ctx.info["600003"]["price"] = 10.0
+        # 卖出 1000 股 @10: gross = 10000 * 0.998 = 9980; fee = max(9.98, 5) + 9.98 = 19.96; net cash = 9960.04
+        # 若不扣卖出费用，按 10000 估算仍只够买 900 股；抬高卖价到 10.02 边界，或直接检查 buy 被现金上限裁剪：
+        limits = AgentSettings.from_env({"AGENT_DB": "x.db", "AGENT_MAX_WEIGHT": "0.20", "AGENT_MAX_EXPOSURE": "1.0",
+                                         "AGENT_MAX_TURNOVER": "1.0", "AGENT_MIN_ORDER_VALUE": "5000"})
+        held2 = {"600002": {"shares": 10000, "sellable": 10000, "price": 10.0, "industry": "银行"}}
+        ctx2 = make_ctx(cash=0.0, holdings=held2, total_assets=100000.0, day_open_equity=100000.0,
+                        peak_equity=100000.0, fees=Fees(commission_rate=0.0003, min_commission=5.0,
+                                                         stamp_tax_rate=0.005, slippage_rate=0.005))
+        # 卖出 2000 股 @10 => gross=19900, fee=max(5.97,5)+99.5=105.47, net cash=19794.53
+        # 买入 600003 目标 0.20 (20000), 受净现金 19794.53 裁剪（若未扣卖出费用则是 20000）
+        ctx2.info["600003"]["price"] = 10.0
+        res = evaluate([{"code": "600002", "action": "sell", "shares_pct": 0.2},
+                        buy_action("600003", weight=0.20)], ctx2, limits)
+        self.assertEqual([o.side for o in res.orders], ["sell", "buy"])
+        buy_order = res.orders[1]
+        self.assertTrue(any("可用现金" in n for n in buy_order.notes), buy_order.notes)
+        self.assertLessEqual(buy_order.shares * 10.05, 19794.53)
 
 
 def held_ctx(shares, **overrides):
@@ -760,6 +800,40 @@ class ObservationTests(EngineTestBase):
         obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="x", session="盘中", fees=engine.fees)
         self.assertEqual(obs.rows, {})
 
+    def test_halted_and_stale_quotes_are_excluded_from_candidates(self):
+        self.market = FakeMarket([quote("600001", "正常"), quote("600002", "停牌", volume=0), quote("600003", "过期", ok=False)])
+        engine = self.engine(self.decision([]))
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="x", session="盘中", fees=engine.fees)
+        self.assertEqual(list(obs.rows), ["600001"])
+
+    def test_holdings_and_candidates_show_extended_features_and_playbook_id(self):
+        self.market = FakeMarket([quote("600001", "甲"), quote("600002", "乙")])
+        self.market.history = lambda codes: {
+            c: {"ret5": 1.2, "ret20": 5.5, "vol20": 2.1, "pos60": 72.5, "ma20_bias": 3.4, "atr_pct": 2.8,
+                "avg_amount20": 2.5e8, "last_date": "2026-12-18"} for c in codes if c in self.market.q}
+        self.market.fundamentals = lambda: {"600001": {"pe": 12.3, "pb": 1.5, "roe": 14.2, "np_yoy": 18.6}}
+        self.market.sentiment = lambda codes: {"date": "2026-12-21", "market": {"positive": 5, "neutral": 2, "negative": 1},
+                                               "per_stock": {"600001": {"positive": 2, "neutral": 1, "negative": 0}}}
+        self.market.hs300_trend = lambda upto: {"ret5": 1.5, "ret20": -2.3, "ma20_bias": -0.8, "last_date": "2026-12-18"}
+        engine = self.engine(self.decision([buy_action("600001")]))
+        engine.run_round("scheduled", MON, decision_id="b1")
+        engine.store._run("INSERT INTO agent_playbook (agent_id, created, text, falsification, status) VALUES (?,?,?,?,'active')",
+                          (engine.settings.agent_id, "t", "回踩企稳再买", "连续3笔亏损"))
+        pid = engine.store.active_playbook(MON.isoformat())[0]["id"]
+        obs = observation.build(self.settings, self.market, engine.account, engine.store, now=MON, trigger="x", session="盘中", fees=engine.fees)
+        obs.data["candidates"], obs.data["screen"] = screen.select(obs.rows, [], [], 10)
+        holding = obs.data["holdings"][0]
+        self.assertEqual((holding["pos60"], holding["ma20_bias"], holding["atr_pct"], holding["pe"], holding["roe"]),
+                         (72.5, 3.4, 2.8, 12.3, 14.2))
+        self.assertEqual(holding["news"], "利好2/中性1/利空0")
+        self.assertEqual(obs.rows["600002"]["amt_ratio"], 2.0)
+        self.assertEqual(obs.data["playbook"][0]["id"], pid)
+        text = observation.render(obs.data)
+        for needle in ("60日分位72.5", "MA20偏离3.4%", "ATR2.8%", "PE12.3", "ROE14.2%", "净利同比18.6%", "新闻利好2/中性1/利空0",
+                       "沪深300中期趋势(截至2026-12-18): 5日+1.50% 20日-2.30% MA20偏离-0.80%", f"- #{pid} 回踩企稳再买",
+                       "60分位72.5", "MA20偏3.4%", "量比2.0"):
+            self.assertIn(needle, text)
+
     def test_holdings_show_own_plan_and_t1_state(self):
         engine = self.engine(self.decision([buy_action()]))
         engine.run_round("scheduled", MON, decision_id="b1")
@@ -793,6 +867,85 @@ class ScreenTests(unittest.TestCase):
         rows, meta = screen.select(self.ROWS, screens, [], 4)
         self.assertEqual([r["code"] for r in rows], ["600009", "600001", "600008", "600002"])      # 两组轮流取
         self.assertEqual([s["matched"] for s in meta["screens"]], [9, 8])                          # 无 PE 的不参与
+
+    def test_new_technical_and_volume_fields_are_screenable(self):
+        rows = {
+            "600001": {"code": "600001", "industry": "", "pos60": 15.0, "ma20_bias": -4.0, "atr_pct": 2.0, "amt_ratio": 2.5},
+            "600002": {"code": "600002", "industry": "", "pos60": 85.0, "ma20_bias": 6.0, "atr_pct": 5.0, "amt_ratio": 0.7},
+        }
+        raw = json.dumps({"screens": [{"name": "低位放量", "where": [
+            ["pos60", "<", 30], ["ma20_bias", "<", 0], ["atr_pct", "<=", 3.0], ["amt_ratio", ">", 1.5]],
+            "sort": "amt_ratio", "desc": True}]})
+        screens, _, dropped = screen.parse_screens(raw)
+        self.assertEqual(dropped, [])
+        picked, _ = screen.select(rows, screens, [], 10)
+        self.assertEqual([r["code"] for r in picked], ["600001"])
+
+
+class MarketDataPatchTests(unittest.TestCase):
+    def test_partial_kt_rows_backfill_missing_via_tencent(self):
+        import pandas as pd
+        from types import SimpleNamespace
+
+        class FakeKT:
+            def get_realtime_tick(self, symbols):
+                return pd.DataFrame([
+                    {"code": "600001", "symbol": "sh600001", "name": "甲", "price": 10.0, "pre_close": 10.0,
+                     "open": 10.0, "high": 10.0, "low": 10.0, "volume_hand": 100, "amount_yuan": 1e5, "time": "2026-12-21 10:00:00", "sec_type": "stock"},
+                    {"code": "000300", "symbol": "sh000300", "name": "沪深300", "price": 4000.0, "pre_close": 4000.0,
+                     "open": 4000.0, "high": 4000.0, "low": 4000.0, "volume_hand": 100, "amount_yuan": 1e8, "time": "2026-12-21 10:00:00", "sec_type": "index"},
+                ])
+
+        requested = []
+
+        def fake_tencent(symbols):
+            requested.append(list(symbols))
+            return [SimpleNamespace(code="600002", name="乙", price=20.0, close_prev=19.5, open=19.8,
+                                    high=20.2, low=19.7, volume=500, amount=100.0, timestamp="2026-12-21 10:00:00")]
+
+        market = MarketData()
+        with patch("data.kt_realtime.get_kt_client", return_value=FakeKT()), \
+                patch("data.realtime.get_realtime", side_effect=fake_tencent):
+            rows = market._fetch_rows(["600001", "600002", "sh000300"])
+        self.assertEqual(requested, [["600002"]])
+        self.assertEqual({r["code"] for r in rows}, {"600001", "600002", "000300"})
+
+        # 补拉抛异常时仍保留 KT 已拿到的数据
+        with patch("data.kt_realtime.get_kt_client", return_value=FakeKT()), \
+                patch("data.realtime.get_realtime", side_effect=RuntimeError("tencent down")):
+            rows = market._fetch_rows(["600001", "600002"])
+        self.assertEqual([r["code"] for r in rows], ["600001", "000300"])
+
+    def test_load_history_extended_features_and_hs300_trend(self):
+        from data import adjusted_daily
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "adj.db")
+            conn = adjusted_daily.connect(path)
+            start = datetime(2026, 9, 1)
+            bars = []
+            for i in range(65):
+                day = (start + timedelta(days=i)).strftime("%Y-%m-%d")
+                px = 10.0 + i * 0.1
+                bars.append(("600001", day, px, px + 0.3, px - 0.2, px, 1000, 3e7, px, 0, 1.0))
+            conn.executemany("INSERT INTO bars (code,date,open,high,low,close,volume,amount,ref,ret,factor) VALUES (?,?,?,?,?,?,?,?,?,?,?)", bars)
+            conn.commit()
+            conn.close()
+            market = MarketData(adjusted_db=path)
+            h = market.history(["600001"])["600001"]
+            self.assertAlmostEqual(h["pos60"], 100.0, places=2)
+            self.assertGreater(h["ma20_bias"], 0)
+            self.assertGreater(h["atr_pct"], 0)
+            # 沪深300 趋势计算：严格只用 < upto 的交易日
+            fake_hs = {(start + timedelta(days=i)).strftime("%Y-%m-%d"): 4000.0 + i * 10 for i in range(30)}
+            upto = (start + timedelta(days=25)).strftime("%Y-%m-%d")
+            with patch.object(market, "hs300_closes", return_value=fake_hs):
+                tr = market.hs300_trend(upto)
+            self.assertEqual(tr["last_date"], (start + timedelta(days=24)).strftime("%Y-%m-%d"))
+            self.assertGreater(tr["ret5"], 0)
+            self.assertGreater(tr["ret20"], 0)
+            self.assertGreater(tr["ma20_bias"], 0)
+            with patch.object(market, "hs300_closes", return_value={k: v for k, v in list(fake_hs.items())[:10]}):
+                self.assertEqual(market.hs300_trend(upto), {})
 
 
 class MarketDayRolloverTests(unittest.TestCase):

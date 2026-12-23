@@ -85,16 +85,21 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
     def feature_row(code: str) -> dict:
         q, h, f = quotes[code], hist.get(code, {}), fundamentals.get(code, {})
         sent = per_stock_sent.get(code)
+        avg_amt = h.get("avg_amount20")
+        amt_ratio = (q.get("amount") or 0) / avg_amt if avg_amt and avg_amt > 0 else None
         return {
             "code": code, "name": q.get("name"), "price": _r(q.get("price")), "chg_pct": _r(q.get("change_pct")),
             "ret5": _r(h.get("ret5")), "ret20": _r(h.get("ret20")), "vol20": _r(h.get("vol20")),
-            "amount_yi": _r((q.get("amount") or 0) / 1e8), "avg_amount20_yi": _r((h["avg_amount20"] or 0) / 1e8) if h.get("avg_amount20") else None,
+            "pos60": _r(h.get("pos60")), "ma20_bias": _r(h.get("ma20_bias")), "atr_pct": _r(h.get("atr_pct")),
+            "amount_yi": _r((q.get("amount") or 0) / 1e8), "avg_amount20_yi": _r(avg_amt / 1e8) if avg_amt else None,
+            "amt_ratio": _r(amt_ratio),
             **{k: _r(f.get(k)) for k in ("pe", "pb", "roe", "np_yoy")},
             "st": int("ST" in str(q.get("name") or "").upper()), "limit": limit_state(q), "industry": industries.get(code, ""),
             "news": f"利好{sent['positive']}/中性{sent['neutral']}/利空{sent['negative']}" if sent else "",
         }
 
     rows = {c: feature_row(c) for c in all_codes if c not in held and not is_delisting(quotes[c]["name"])
+            and quotes[c].get("quote_ok") and (quotes[c].get("volume") or 0) > 0
             and (hist.get(c, {}).get("avg_amount20") or 0) >= settings.min_amount}
 
     # 账户
@@ -130,12 +135,19 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
         price = q.get("price") or pos.get("current_price") or pos["buy_price"]
         sellable = account.get_sellable_shares(code, trade_date=today)
         plan = plans.get(code) or {}
+        h_hist = hist.get(code, {})
+        f = fundamentals.get(code, {})
+        sent = per_stock_sent.get(code)
         holdings.append({
             "code": code, "name": pos.get("name"), "shares": pos["shares"], "sellable": sellable,
             "t1": "可卖" if sellable else "今日买入，T+1锁定", "cost": _r(pos["buy_price"]), "price": _r(price),
             "unrealized_pct": _r((price / pos["buy_price"] - 1) * 100), "weight_pct": _r(price * pos["shares"] / equity * 100 if equity else 0),
             "hold_days": market.hold_days(pos.get("buy_date", today), today), "chg_pct": _r(q.get("change_pct")),
             "high": _r(q.get("high")), "low": _r(q.get("low")), "limit": limit_state(q), "industry": industries.get(code, ""),
+            "ret5": _r(h_hist.get("ret5")), "ret20": _r(h_hist.get("ret20")), "vol20": _r(h_hist.get("vol20")),
+            "pos60": _r(h_hist.get("pos60")), "ma20_bias": _r(h_hist.get("ma20_bias")), "atr_pct": _r(h_hist.get("atr_pct")),
+            **{k: _r(f.get(k)) for k in ("pe", "pb", "roe", "np_yoy")},
+            "news": f"利好{sent['positive']}/中性{sent['neutral']}/利空{sent['negative']}" if sent else "",
             "plan": {k: plan.get(k) for k in ("stop_loss", "take_profit", "thesis", "invalidation", "horizon_days", "confidence")} if plan else None,
         })
 
@@ -158,14 +170,18 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
     exit_events = [json.loads(e["detail"]) for e in store.events_since(last["ts"] if last else "", ("exit_plan_executed",))]
     feedback = [{"code": o["code"], "side": o["side"], "status": o["status"], "reason": o["reason"]}
                 for o in store.last_round_feedback()]
-    playbook = [{"text": p["text"], "falsification": p["falsification"]} for p in store.active_playbook(now.isoformat())]
+    playbook = [{"id": p["id"], "text": p["text"], "falsification": p["falsification"]} for p in store.active_playbook(now.isoformat())]
     refl = store.last_reflection(today)
     reflection = {"date": refl["trade_date"], "summary": (refl["summary"] or "")[:300]} if refl and refl["summary"] else None
+    hs300_trend_raw = getattr(market, "hs300_trend", lambda *_: {})(today) or {}
+    hs300_trend = ({k: _r(v) if k != "last_date" else v for k, v in hs300_trend_raw.items()}
+                   if hs300_trend_raw else {})
 
     data = {
         "time": now.strftime("%Y-%m-%d %H:%M"), "weekday": "周" + WEEKDAYS[now.weekday()], "session": session, "trigger": trigger,
         "account": account_block, "holdings": holdings,
         "market": {"indices": {k: {"price": _r(v["price"]), "chg_pct": _r(v["change_pct"])} for k, v in indices.items()},
+                   "hs300_trend": hs300_trend,
                    "breadth": _breadth([quotes[c] for c in universe if c in quotes]),
                    "news_market": sentiment.get("market") or {}, "news_date": sentiment.get("date"), "industry_moves": _industry_moves(rows)},
         "candidates": [], "screen": {},   # 由 engine 执行模型的筛选条件后填入
@@ -183,7 +199,8 @@ def _row(r: dict) -> str:
     def v(key, unit=""):
         return "-" if r.get(key) is None else f"{r[key]}{unit}"
     return (f"{r['code']} {r['name']} | {r.get('src', '')} | 价{v('price')} 日{v('chg_pct', '%')} 5日{v('ret5', '%')} 20日{v('ret20', '%')} "
-            f"波动{v('vol20', '%')} 额{v('amount_yi')}亿/20日均{v('avg_amount20_yi')}亿 "
+            f"波动{v('vol20', '%')} 60分位{v('pos60')} MA20偏{v('ma20_bias', '%')} ATR{v('atr_pct', '%')} "
+            f"额{v('amount_yi')}亿/20日均{v('avg_amount20_yi')}亿(量比{v('amt_ratio')}) "
             f"PE{v('pe')} PB{v('pb')} ROE{v('roe', '%')} 净利同比{v('np_yoy', '%')} {r.get('limit') or ''} "
             f"行业:{r.get('industry') or '未知'} 新闻{r.get('news') or '无'}")
 
@@ -206,13 +223,29 @@ def render(data: dict) -> str:
         plan = h["plan"] or {}
         plan_txt = (f"你的计划: 止损{plan.get('stop_loss')} 止盈{plan.get('take_profit')} 周期{plan.get('horizon_days')}日 "
                     f"理由[{plan.get('thesis') or ''}] 失效[{plan.get('invalidation') or ''}]") if plan else "你尚未为它设退出计划"
+        meta_parts = []
+        tech = [f"{lbl}{h[k]}{u}" for lbl, k, u in (
+            ("5日", "ret5", "%"), ("20日", "ret20", "%"), ("波动", "vol20", "%"),
+            ("60日分位", "pos60", ""), ("MA20偏离", "ma20_bias", "%"), ("ATR", "atr_pct", "%")) if h.get(k) is not None]
+        if tech:
+            meta_parts.append(" ".join(tech))
+        fund = [f"{lbl}{h[k]}{u}" for lbl, k, u in (
+            ("PE", "pe", ""), ("PB", "pb", ""), ("ROE", "roe", "%"), ("净利同比", "np_yoy", "%")) if h.get(k) is not None]
+        if fund:
+            meta_parts.append(" ".join(fund))
+        if h.get("news"):
+            meta_parts.append(f"新闻{h['news']}")
+        extra_line = ("\n    " + " | ".join(meta_parts)) if meta_parts else ""
         lines.append(f"{h['code']} {h['name']} {h['shares']}股(可卖{h['sellable']}，{h['t1']}) 成本{h['cost']} 现价{h['price']} "
                      f"浮盈{h['unrealized_pct']:+.2f}% 占比{h['weight_pct']}% 持有{h['hold_days']}日 今日{h['chg_pct']}% 高{h['high']}/低{h['low']} "
-                     f"{h['limit']} 行业:{h['industry'] or '未知'}\n    {plan_txt}")
+                     f"{h['limit']} 行业:{h['industry'] or '未知'}{extra_line}\n    {plan_txt}")
     idx = "，".join(f"{({'hs300': '沪深300', 'sse': '上证', 'chinext': '创业板指'}[k])} {v['price']}({v['chg_pct']:+.2f}%)" for k, v in m["indices"].items())
+    tr = m.get("hs300_trend") or {}
+    trend_parts = [f"{lbl}{tr[k]:+.2f}%" for lbl, k in (("5日", "ret5"), ("20日", "ret20"), ("MA20偏离", "ma20_bias")) if tr.get(k) is not None]
+    trend_line = (f"\n沪深300中期趋势(截至{tr.get('last_date') or '昨收'}): " + " ".join(trend_parts)) if trend_parts else ""
     b = m["breadth"]
     nm = m["news_market"]
-    lines.append(f"【大盘】{idx or '指数缺失'}\n广度(样本{b['sample']}只): 上涨{b['up']} 下跌{b['down']} 平{b['flat']} 涨停{b['limit_up']} 跌停{b['limit_down']}（{b['note']}）"
+    lines.append(f"【大盘】{idx or '指数缺失'}{trend_line}\n广度(样本{b['sample']}只): 上涨{b['up']} 下跌{b['down']} 平{b['flat']} 涨停{b['limit_up']} 跌停{b['limit_down']}（{b['note']}）"
                  + (f"\n财经头条情绪({m['news_date']}): 利好{nm.get('positive', 0)} 中性{nm.get('neutral', 0)} 利空{nm.get('negative', 0)}" if nm else ""))
     if m["industry_moves"]:
         def moves(items):
@@ -240,7 +273,8 @@ def render(data: dict) -> str:
         lines.extend(f"{f['side']} {f['code']} {({'rejected': '被拒绝', 'failed': '未成交'}).get(f['status'], '被裁剪(其余部分已执行)')}: {f['reason']}" for f in data["feedback"])
     if data["playbook"]:
         lines.append("【你自己总结的经验手册（仅供参考，须结合当前行情独立判断，随时可被证伪）】")
-        lines.extend(f"- {p['text']}（证伪条件: {p['falsification'] or '无'}）" for p in data["playbook"])
+        lines.extend((f"- #{p['id']} " if p.get("id") is not None else "- ") + f"{p['text']}（证伪条件: {p['falsification'] or '无'}）"
+                     for p in data["playbook"])
     if data.get("reflection"):
         lines.append(f"【你最近一次收盘复盘（{data['reflection']['date']}，仅供参考）】{data['reflection']['summary']}")
     return "\n".join(lines)

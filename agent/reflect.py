@@ -10,7 +10,7 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
-from agent import outcomes
+from agent import backcheck, outcomes
 from agent.llm import _clean
 
 logger = logging.getLogger("agent.reflect")
@@ -21,6 +21,9 @@ TEXT_CAP, EVIDENCE_CAP, FALSIFY_CAP, REASON_CAP, SUMMARY_CAP = 120, 300, 120, 16
 DEFAULT_EXPIRES_DAYS, MIN_EXPIRES_DAYS, MAX_EXPIRES_DAYS = 20, 5, 60
 MAX_ATTEMPTS = 3
 RETRY_AFTER = timedelta(minutes=15)
+STAT_RETIRE_MIN_N = 3
+STAT_RETIRE_MAX_EXCESS = -1.5
+STAT_RETIRE_MAX_WIN_RATE = 0.34
 
 SYSTEM_PROMPT = """你是一名 A 股纸面模拟账户的交易员本人，现在是收盘后的复盘时间。
 你要诚实地回看自己今天的决策与已成熟的事后表现，维护一本给明天的你看的经验手册。
@@ -39,7 +42,8 @@ OUTPUT_SPEC = f"""【输出格式】只返回一个 JSON 对象（json）：
     {{"text": "一条可执行的经验，{TEXT_CAP}字内",
      "evidence": "证据：引用输入中的代码/日期/数字，{EVIDENCE_CAP}字内",
      "falsification": "什么情况出现就说明这条经验错了，{FALSIFY_CAP}字内",
-     "expires_days": {MIN_EXPIRES_DAYS}到{MAX_EXPIRES_DAYS}的交易日数，缺省{DEFAULT_EXPIRES_DAYS}}}
+     "expires_days": {MIN_EXPIRES_DAYS}到{MAX_EXPIRES_DAYS}的交易日数，缺省{DEFAULT_EXPIRES_DAYS},
+     "rule": {{"where": [["字段", ">|>=|<|<=|=", 数值]], "horizon": 5}}（可选；字段限 {", ".join(sorted(backcheck.REPLAY_FIELDS))}，若经验是选股规律建议给出，系统会用近期历史行情自动回验）}}
   ],
   "playbook_updates": [
     {{"id": 现有经验的编号, "action": "keep|retire|revise", "reason": "对照其证伪条件与今日证据的判断，{REASON_CAP}字内",
@@ -87,7 +91,8 @@ def _performance(store, account, trade_date: str) -> str:
     return "\n".join(lines)
 
 
-def build_input(engine, trade_date: str, rows: List[dict], playbook: List[dict]) -> str:
+def build_input(engine, trade_date: str, rows: List[dict], playbook: List[dict],
+                pb_stats: Dict[int, dict] = None, setup_stats: Dict[str, dict] = None) -> str:
     """复盘输入全部由系统从日志库与账户计算；rows 为上次复盘以来新成熟的事后评估。"""
     store, account, market = engine.store, engine.account, engine.market
     out = [f"【复盘日期】{trade_date}", "【账户表现】" + _performance(store, account, trade_date)]
@@ -127,17 +132,25 @@ def build_input(engine, trade_date: str, rows: List[dict], playbook: List[dict])
     out.append("【新成熟的事后评估（收盘到收盘，相对沪深300）】" + ("" if rows else "无"))
     for r in rows[-40:]:
         if r["side"] == "buy":
-            plan = {"stop": f" 止损价被收盘触及(第{r['plan_day']}日)", "target": f" 止盈价被收盘触及(第{r['plan_day']}日)",
-                    "none": " 10日内止损止盈均未被收盘触及"}.get(r["plan_hit"], "")
+            plan = {"stop": f" 止损价被触及(第{r['plan_day']}日)", "target": f" 止盈价被触及(第{r['plan_day']}日)",
+                    "none": " 10日内止损止盈均未被触及"}.get(r["plan_hit"], "")
             out.append(f"{r['code']} {r['trade_date']}买入后{r['horizon']}日 {r['ret_pct']:+.2f}% vs沪深300 {r['hs300_ret_pct']:+.2f}% "
                        f"超额{r['ret_pct'] - r['hs300_ret_pct']:+.2f}%{plan}")
         else:
             verdict = "卖飞(卖后上涨)" if r["ret_pct"] > 0 else "避开下跌"
             out.append(f"{r['code']} {r['trade_date']}卖出后{r['horizon']}日 该股{r['ret_pct']:+.2f}% 沪深300 {r['hs300_ret_pct']:+.2f}% → {verdict}")
 
+    if setup_stats:
+        out.append("【各战法实盘统计（5日相对沪深300）】")
+        for name, st in sorted(setup_stats.items(), key=lambda kv: (-kv[1]["n"], kv[0])):
+            out.append(f"{name}: {st['n']}笔 均超额{st['mean_excess']:+.2f}% 胜率{st['win_rate']:.0%}")
+
     out.append("【现有经验手册（逐条对照证伪条件给出 keep/retire/revise）】" + ("" if playbook else "空"))
-    out.extend(f"#{p['id']} (建于{p['created']}，到期{p['expires'] or '无'}) {p['text']} | 证据:{p['evidence'] or '无'} | 证伪条件:{p['falsification'] or '无'}"
-               for p in playbook)
+    for p in playbook:
+        st = (pb_stats or {}).get(p["id"])
+        stat_txt = (f" | 实盘5日验证: {st['n']}笔 均超额{st['mean_excess']:+.2f}% 胜率{st['win_rate']:.0%}"
+                    if st else " | 实盘5日验证: 尚无成熟样本")
+        out.append(f"#{p['id']} (建于{p['created']}，到期{p['expires'] or '无'}) {p['text']} | 证据:{p['evidence'] or '无'} | 证伪条件:{p['falsification'] or '无'}{stat_txt}")
     return "\n".join(out)
 
 
@@ -186,9 +199,13 @@ def parse_reflection(raw: Optional[str], playbook: List[dict], refs: set) -> Tup
                 days = int(float(item.get("expires_days")))
             except (TypeError, ValueError):
                 days = DEFAULT_EXPIRES_DAYS
+            rule, rule_err = backcheck.parse_rule(item.get("rule"))
+            if rule_err:
+                dropped.append(f"lessons_new[{i}] rule 已忽略({rule_err}): {text[:20]}")
+                rule = None
             existing.add(re.sub(r"\s+", "", text))
             lessons.append({"text": text, "evidence": evidence, "falsification": falsification,
-                            "expires_days": min(max(days, MIN_EXPIRES_DAYS), MAX_EXPIRES_DAYS)})
+                            "expires_days": min(max(days, MIN_EXPIRES_DAYS), MAX_EXPIRES_DAYS), "rule": rule})
 
     updates, seen = [], set()
     items = data.get("playbook_updates") if isinstance(data.get("playbook_updates"), list) else []
@@ -215,8 +232,9 @@ def parse_reflection(raw: Optional[str], playbook: List[dict], refs: set) -> Tup
             "unjudged": sorted(set(known) - seen)}, dropped
 
 
-def plan_playbook(result: dict, playbook: List[dict], trade_date: str) -> Tuple[dict, List[int]]:
-    """把校验后的结果落成手册变更；超过上限时淘汰最旧的老经验（本次新增的不淘汰）。返回 (playbook 写入参数, 被淘汰的 id)。"""
+def plan_playbook(result: dict, playbook: List[dict], trade_date: str,
+                  pb_stats: Dict[int, dict] = None) -> Tuple[dict, List[int]]:
+    """把校验后的结果落成手册变更；实盘证伪先淘汰，超过上限时再淘汰最旧的老经验。返回 (playbook 写入参数, 被淘汰的 id)。"""
     changes, retired = [], set()
     by_id = {p["id"]: p for p in playbook}
     for u in result["updates"]:
@@ -226,6 +244,18 @@ def plan_playbook(result: dict, playbook: List[dict], trade_date: str) -> Tuple[
         elif u["action"] == "revise":
             note = f"{by_id[u['id']]['evidence'] or ''} | 修订{trade_date}: {u['reason']}"
             changes.append((u["id"], {"text": u["text"], "evidence": note[-EVIDENCE_CAP:]}))
+    stats_retired = []
+    for p in playbook:
+        pid = p["id"]
+        if pid in retired:
+            continue
+        st = (pb_stats or {}).get(pid)
+        if (st and st["n"] >= STAT_RETIRE_MIN_N
+                and st["mean_excess"] <= STAT_RETIRE_MAX_EXCESS
+                and st["win_rate"] < STAT_RETIRE_MAX_WIN_RATE):
+            changes.append((pid, {"status": "retired"}))
+            retired.add(pid)
+            stats_retired.append(pid)
     alive = [p["id"] for p in playbook if p["id"] not in retired]
     over = max(0, len(alive) + len(result["lessons"]) - MAX_ACTIVE_LESSONS)
     capped = sorted(alive)[:over]
@@ -234,7 +264,7 @@ def plan_playbook(result: dict, playbook: List[dict], trade_date: str) -> Tuple[
     lessons = [{"created": trade_date, "text": l["text"], "evidence": l["evidence"], "falsification": l["falsification"],
                 "expires": (date.fromisoformat(trade_date) + timedelta(days=-(-l["expires_days"] * 7 // 5))).isoformat()}
                for l in result["lessons"]]
-    return {"changes": changes, "lessons": lessons}, capped
+    return {"changes": changes, "lessons": lessons, "retired_by_stats": stats_retired}, capped
 
 
 # ── 调度与执行 ───────────────────────────────────────────────────────
@@ -292,7 +322,8 @@ def _reflect(engine, trade_date: str, now: datetime, dry_run: bool, attempts: in
             store.save_reflection(trade_date, {"status": "skipped", "summary": "无决策、无持仓、无新评估", "attempts": attempts, "created_at": stamp})
         return {"status": "skipped", "trade_date": trade_date}
 
-    data = build_input(engine, trade_date, rows, playbook)
+    pb_stats, setup_stats = outcomes.scorecards(store, horizon=5)
+    data = build_input(engine, trade_date, rows, playbook, pb_stats=pb_stats, setup_stats=setup_stats)
     refs = set(_CODE.findall(data)) | set(_DATE.findall(data))
     prompt = data + "\n\n" + OUTPUT_SPEC
     res = engine.llm(SYSTEM_PROMPT, prompt, model=s.model, timeout=s.llm_timeout, max_tokens=s.llm_max_tokens)
@@ -308,12 +339,32 @@ def _reflect(engine, trade_date: str, now: datetime, dry_run: bool, attempts: in
             store.save_reflection(trade_date, {**base, "status": "error", "error": error[:500]})
         return {"status": "error", "trade_date": trade_date, "error": error, "prompt": prompt, "raw_response": res.get("content")}
 
-    changes, capped = plan_playbook(result, playbook, trade_date)
+    if any(l.get("rule") for l in result["lessons"]) and hasattr(engine.market, "adjusted_db"):
+        panel = backcheck.load_replay_panel(trade_date, adjusted_db=engine.market.adjusted_db)
+        kept = []
+        for l in result["lessons"]:
+            rule = l.get("rule")
+            if not rule:
+                kept.append(l)
+                continue
+            chk = backcheck.verify_rule(rule, trade_date, min_amount=s.min_amount, preloaded=panel)
+            if chk["status"] == "ok" and not chk["passed"]:
+                dropped.append(f"lessons_new 历史回验未通过({chk['hits']}次 {chk['horizon']}日均超额{chk['mean_excess_pct']:+.2f}%): {l['text'][:20]}")
+                continue
+            if chk["status"] == "ok" and chk["hits"] >= backcheck.MIN_HITS:
+                tag = f" [历史回验:{chk['hits']}次 {chk['horizon']}日均超额{chk['mean_excess_pct']:+.2f}% 胜率{chk['win_rate']:.0%}]"
+                l["evidence"] = (l["evidence"][:max(0, EVIDENCE_CAP - len(tag))] + tag)[:EVIDENCE_CAP]
+            kept.append(l)
+        result["lessons"] = kept
+
+    changes, capped = plan_playbook(result, playbook, trade_date, pb_stats=pb_stats)
     parsed = {"summary": result["summary"], "lessons_new": result["lessons"], "updates": result["updates"],
+              "retired_by_stats": changes.get("retired_by_stats", []),
               "retired_by_cap": capped, "unjudged": result["unjudged"], "dropped": dropped}
     new_ids = []
     if not dry_run:
         new_ids = store.save_reflection(trade_date, {**base, "status": "done", "summary": result["summary"], "parsed": parsed}, changes)
-        logger.info("复盘 %s 完成: 新增%d 更新%d 淘汰%d 丢弃%d", trade_date, len(new_ids), len(result["updates"]), len(capped), len(dropped))
+        logger.info("复盘 %s 完成: 新增%d 更新%d 证伪淘汰%d 上限淘汰%d 丢弃%d", trade_date, len(new_ids),
+                    len(result["updates"]), len(parsed["retired_by_stats"]), len(capped), len(dropped))
     return {"status": "done", "trade_date": trade_date, "dry_run": dry_run, "prompt": prompt, "raw_response": res.get("content"),
             "result": parsed, "new_lesson_ids": new_ids, "usage": usage}

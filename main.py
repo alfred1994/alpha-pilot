@@ -298,18 +298,18 @@ def cmd_style_shadow(args):
     from strategy.style_shadow import run_daily
     client = HiThinkClient(timeout=60)
     summary = run_daily(client=client if client.available else None)
-    try:  # 行业集中度上限用的行业缓存：只补持仓+最新风格池里缺失的代码；失败只影响行业上限，不影响风格池
-        from data.industry_map import live_codes, refresh_industry_map
-        summary["industry_map"] = refresh_industry_map(live_codes())
-    except Exception as exc:  # noqa: BLE001
-        summary["industry_map"] = f"error: {type(exc).__name__}: {exc}"
     if summary.get("status") == "ok":
-        # 学习闭环：按影子证据每周至多调整一次风格名额或持有期；失败不影响风格池本身。
+        # 学习闭环：先执行风格自动调仓，避免后续慢速行业拉取阻塞或超时中断调仓。
         try:
             from strategy.style_allocator import run as run_allocator
             summary["allocation"] = run_allocator(summary.get("date"))
         except Exception as exc:  # noqa: BLE001
             summary["allocation"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    try:  # 行业集中度上限用的行业缓存：按优先级与每日预算补缺；失败只影响行业上限，不影响风格池
+        from data.industry_map import DAILY_REFRESH_BUDGET, live_codes, refresh_industry_map
+        summary["industry_map"] = refresh_industry_map(live_codes(), max_fetch=DAILY_REFRESH_BUDGET)
+    except Exception as exc:  # noqa: BLE001
+        summary["industry_map"] = f"error: {type(exc).__name__}: {exc}"
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return {"errors": [] if summary.get("status") == "ok" else ["style_shadow"]}
 
@@ -794,17 +794,6 @@ def cmd_closure_repair(args):
     return {"errors": result["after"]["overall"].get("critical", [])}
 
 
-def cmd_realtime():
-    """事件驱动交易员"""
-    import asyncio
-    from realtime.event_driven_trader import main
-
-    print("事件驱动交易员启动...")
-    print("实时行情监控 + 异步事件处理")
-    print("按 Ctrl+C 退出")
-    asyncio.run(main())
-
-
 def cmd_auto_rehearsal(args):
     """自动盯盘连续演练"""
     from scheduler.rehearsal import run_auto_rehearsal
@@ -1118,7 +1107,6 @@ def main():
     group.add_argument("--ops-status", action="store_true", help="自动盯盘运维状态汇总")
     group.add_argument("--closure-check", action="store_true", help="正式模拟盘日内闭环缺口诊断")
     group.add_argument("--closure-repair", action="store_true", help="正式模拟盘闭环缺口自愈")
-    group.add_argument("--realtime", action="store_true", help="事件驱动交易员（实时行情+异步）")
     group.add_argument("--list-strategies", action="store_true", help="列出可用于回测的技术策略")
     group.add_argument("--web", action="store_true", help="启动 Web 可视化仪表盘大屏")
     group.add_argument("--resolve-crash", action="store_true", help="标记最近系统崩溃已解决并复原")
@@ -1321,9 +1309,6 @@ def main():
         result = cmd_style_allocation_rollback(args)
     elif args.lottery_picks or args.lottery_capture or args.lottery_import:
         result = cmd_lottery(args)
-    elif args.realtime:
-        cmd_realtime()
-        return
     elif args.web:
         cmd_web(args)
         return

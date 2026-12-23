@@ -517,6 +517,7 @@ class DailyReviewer:
             except ValueError:
                 pass
         cutoff = (anchor - timedelta(days=days)).strftime("%Y-%m-%d")
+        end_date = anchor.strftime("%Y-%m-%d")
         try:
             from data.database import Database
             with Database(db_path=self.db_path) as db:
@@ -528,10 +529,12 @@ class DailyReviewer:
                            AVG(pnl_pct) AS avg_pnl
                     FROM trades
                     WHERE action = 'SELL' AND pnl_pct IS NOT NULL
+                      AND COALESCE(is_replay, 0) = 0
                       AND substr(created_at, 1, 10) >= ?
+                      AND substr(created_at, 1, 10) <= ?
                     GROUP BY regime ORDER BY total DESC
                     """,
-                    (cutoff,),
+                    (cutoff, end_date),
                 ).fetchall()
                 for row in rows:
                     total = row["total"] or 0
@@ -550,9 +553,10 @@ class DailyReviewer:
                     FROM candidate_outcomes
                     WHERE net_return_5d IS NOT NULL
                       AND observation_date >= ?
+                      AND observation_date <= ?
                     GROUP BY regime ORDER BY total DESC
                     """,
-                    (cutoff,),
+                    (cutoff, end_date),
                 ).fetchall()
                 for row in rows:
                     total = row["total"] or 0

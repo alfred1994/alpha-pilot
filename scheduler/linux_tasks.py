@@ -772,11 +772,20 @@ def _check_script(path: str, key: str) -> UnattendedItem:
         return UnattendedItem(f"脚本:{key}", False, "warn", str(e))
 
 
+def _agent_check_enabled(project_dir: str) -> bool:
+    """仅当 AGENT_ENABLED 开启或存在 ai_agent.log 时才巡检 AI 自主交易员。"""
+    flag = os.environ.get("AGENT_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+    return flag or os.path.exists(os.path.join(project_dir, "logs", "ai_agent.log"))
+
+
 def _check_logs(project_dir: str) -> List[UnattendedItem]:
     """检查Linux无人值守日志"""
     items = []
     log_dir = os.path.join(project_dir, "logs")
-    for name, log_name in LOG_NAMES.items():
+    log_entries = list(LOG_NAMES.items())
+    if _agent_check_enabled(project_dir):
+        log_entries.append(("AI-Agent", "ai_agent.log"))
+    for name, log_name in log_entries:
         path = os.path.join(log_dir, log_name)
         text = _read_tail(path)
         if not text:
@@ -789,12 +798,13 @@ def _check_logs(project_dir: str) -> List[UnattendedItem]:
             ))
             continue
         parsed = _parse_log_tail(text)
-        if name == "Auto" and parsed.get("last_start") and not parsed.get("last_end"):
+        if name in ("Auto", "AI-Agent") and parsed.get("last_start") and not parsed.get("last_end"):
+            mode_flag = "--auto" if name == "Auto" else "--ai-agent"
             items.append(UnattendedItem(
                 name=f"日志:{name}",
                 ok=True,
                 severity="ok",
-                detail=f"running_since={parsed.get('last_start')} args={parsed.get('last_args')} 尚无END，符合长驻--auto日志形态",
+                detail=f"running_since={parsed.get('last_start')} args={parsed.get('last_args')} 尚无END，符合长驻{mode_flag}日志形态",
             ))
             continue
         last_exit = parsed.get("last_exit")
@@ -833,6 +843,12 @@ def run_linux_unattended_status(
             items.append(UnattendedItem(f"systemd:{key}", False, "critical", f"不存在: {paths[key]}", "运行 python3 main.py --linux-tasks 重新生成。"))
         else:
             items.append(UnattendedItem(f"systemd:{key}", True, "ok", paths[key]))
+    if _agent_check_enabled(project_dir):
+        items.append(_check_script(paths["run_ai_agent"], "run_ai_agent"))
+        if not os.path.exists(paths["agent_service"]):
+            items.append(UnattendedItem("systemd:agent_service", False, "critical", f"不存在: {paths['agent_service']}", "运行 python3 main.py --linux-tasks 重新生成。"))
+        else:
+            items.append(UnattendedItem("systemd:agent_service", True, "ok", paths["agent_service"]))
 
     if check_systemd:
         try:

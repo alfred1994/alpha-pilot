@@ -190,7 +190,9 @@ def _sell(action: dict, ctx: GuardCtx, result: GuardResult, budget: dict, sold_c
     if shares >= held:
         budget["positions"] -= 1
     est = shares * price
-    budget["cash"] += est
+    gross = shares * price * (1 - ctx.fees.slippage_rate)
+    fee = max(gross * ctx.fees.commission_rate, ctx.fees.min_commission) + gross * ctx.fees.stamp_tax_rate
+    budget["cash"] += max(0.0, gross - fee)
     budget["market_value"] -= est
     if holding.get("industry"):
         budget["industry"][holding["industry"]] = budget["industry"].get(holding["industry"], 0.0) - est

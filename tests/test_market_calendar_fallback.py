@@ -23,6 +23,7 @@ def assert_true(condition, message):
 def _reset_cache():
     mc._trading_dates_cache = None
     mc._cache_date = None
+    mc._calendar_by_year.clear()
 
 
 def test_holiday_table_fallback():
@@ -82,11 +83,58 @@ def test_baostock_path_unaffected():
                     "Baostock范围内未列出的日期视为非交易日")
 
 
+def test_cross_year_2027_and_multi_year_cache():
+    print("测试4: 2026->2027 跨年节假日兜底与多年度缓存互不驱逐")
+    _reset_cache()
+    with mock.patch.object(
+        history_module, "query_baostock_trade_dates",
+        side_effect=RuntimeError("baostock down"),
+    ) as mock_query:
+        assert_true(not mc.is_trading_day("20270101"), "2027元旦(1/1)不是交易日")
+        nxt = mc.next_trading_day("20261231")
+        assert_true(nxt == "20270104", f"2026-12-31 下一交易日是 2027-01-04 (got {nxt})")
+        # 反复交替查询 2026 与 2027，各自缓存不应互相驱逐
+        assert_true(mc.is_trading_day("20261231"), "2026-12-31 是交易日")
+        assert_true(not mc.is_trading_day("20270208"), "2027春节(2/8)不是交易日")
+        assert_true(mc.is_trading_day("20260224"), "再次查2026命中缓存")
+        assert_true(mock_query.call_count == 2,
+                    f"2026/2027各只查询一次Baostock (got {mock_query.call_count})")
+
+
+def test_degraded_cache_ttl_recovers():
+    print("测试5: 降级/表外年份缓存TTL到期后自动重试恢复")
+    _reset_cache()
+    clock = [100.0]
+    with mock.patch.object(mc.time, "monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(
+            history_module, "query_baostock_trade_dates",
+            side_effect=RuntimeError("transient timeout"),
+        ) as mock_fail:
+            assert_true(not mc.is_trading_day("20310506"), "表外年份首次降级返回False")
+            clock[0] += 10.0
+            assert_true(not mc.is_trading_day("20310506"), "TTL内再次查询命中降级缓存")
+            assert_true(mock_fail.call_count == 1,
+                        f"TTL内不重复打Baostock (got {mock_fail.call_count})")
+
+        clock[0] += mc.DEGRADED_CACHE_TTL_SECONDS
+        with mock.patch.object(
+            history_module, "query_baostock_trade_dates",
+            return_value={"data": [["2031-05-06", "1"]]},
+        ) as mock_ok:
+            assert_true(mc.is_trading_day("20310506"), "TTL过期后重试并恢复正常交易日判断")
+            clock[0] += 10_000.0
+            assert_true(mc.is_trading_day("20310506"), "成功缓存永久有效")
+            assert_true(mock_ok.call_count == 1,
+                        f"恢复后仅请求一次Baostock (got {mock_ok.call_count})")
+
+
 def main():
     try:
         test_holiday_table_fallback()
         test_unknown_year_fails_closed()
         test_baostock_path_unaffected()
+        test_cross_year_2027_and_multi_year_cache()
+        test_degraded_cache_ttl_recovers()
     finally:
         _reset_cache()
     print("\n全部交易日历降级测试通过")

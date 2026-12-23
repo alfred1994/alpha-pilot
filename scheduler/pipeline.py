@@ -2523,40 +2523,50 @@ def _run_review_impl(*, resume_snapshot: dict = None) -> PipelineResult:
             detail=detail_summary,
         ))
 
+        import config as _cfg
+        is_style_mode = (CANDIDATE_SOURCE == "style_pools" or _cfg.CANDIDATE_SOURCE == "style_pools")
         adaptive_data = {}
-        try:
-            from strategy.adaptive import AdaptiveEngine
-            adaptive = AdaptiveEngine()
-            # 固定规则只负责生成绩效分析，不再直接调整明日参数；明日策略
-            # 由下方的 LLM 日终策略指令统一决定。
-            adaptive_data = adaptive.analyze_and_adjust(days=10, apply_adjustments=False)
-            # 提取自适应分析关键信息
-            adj_status = adaptive_data.get("status", "unknown")
-            regime = adaptive_data.get("regime", {})
-            regime_type = regime.get("type", "") if isinstance(regime, dict) else str(regime)
-            adj_detail = f"状态={adj_status}"
-            if regime_type:
-                adj_detail += f" 市场环境={regime_type}"
+        if is_style_mode:
             result.steps.append(StepResult(
-                name="自适应分析", success=True,
+                name="旧版记忆与自适应",
+                success=True,
                 elapsed=time.time() - t0,
-                detail=adj_detail,
+                detail="style_pools模式跳过未消费的旧六维教训/记忆/Prompt进化",
             ))
-        except Exception as e:
-            logger.warning(f"自适应分析失败(非致命): {e}")
+        else:
+            try:
+                from strategy.adaptive import AdaptiveEngine
+                adaptive = AdaptiveEngine()
+                # 固定规则只负责生成绩效分析，不再直接调整明日参数；明日策略
+                # 由下方的 LLM 日终策略指令统一决定。
+                adaptive_data = adaptive.analyze_and_adjust(days=10, apply_adjustments=False)
+                # 提取自适应分析关键信息
+                adj_status = adaptive_data.get("status", "unknown")
+                regime = adaptive_data.get("regime", {})
+                regime_type = regime.get("type", "") if isinstance(regime, dict) else str(regime)
+                adj_detail = f"状态={adj_status}"
+                if regime_type:
+                    adj_detail += f" 市场环境={regime_type}"
+                result.steps.append(StepResult(
+                    name="自适应分析", success=True,
+                    elapsed=time.time() - t0,
+                    detail=adj_detail,
+                ))
+            except Exception as e:
+                logger.warning(f"自适应分析失败(非致命): {e}")
 
-        try:
-            from strategy.ab_test import ABTestManager
-            from data.database import Database
-            with Database() as _ab_db:
-                concluded = ABTestManager(_ab_db).evaluate_all_running()
-            result.steps.append(StepResult(
-                name="A/B影子评估", success=True,
-                elapsed=time.time() - t0,
-                detail=f"本次完成{len(concluded)}个实验，未达样本的实验继续运行",
-            ))
-        except Exception as e:
-            logger.warning(f"A/B影子评估失败(非致命): {e}")
+            try:
+                from strategy.ab_test import ABTestManager
+                from data.database import Database
+                with Database() as _ab_db:
+                    concluded = ABTestManager(_ab_db).evaluate_all_running()
+                result.steps.append(StepResult(
+                    name="A/B影子评估", success=True,
+                    elapsed=time.time() - t0,
+                    detail=f"本次完成{len(concluded)}个实验，未达样本的实验继续运行",
+                ))
+            except Exception as e:
+                logger.warning(f"A/B影子评估失败(非致命): {e}")
 
         try:
             from review.llm_review import (
@@ -2621,37 +2631,40 @@ def _run_review_impl(*, resume_snapshot: dict = None) -> PipelineResult:
                     detail="策略指令生成异常，沿用上一有效版本",
                     error=str(e),
                 ))
-            lesson_count = extract_and_save_lessons(
-                review_data,
-                llm_analysis=llm_analysis,
-                adaptive_data=adaptive_data,
-            )
-            evolution = run_decision_evolution_analysis()
-            memory_report = {}
-            try:
-                from strategy.memory import TradeMemory
-                with TradeMemory() as memory:
-                    memory_report = memory.consolidate_layers(
-                        date=result.date,
-                        lookback_days=10,
-                    )
-                result.steps.append(StepResult(
-                    name="分层记忆进化", success=True,
-                    elapsed=time.time() - t0,
-                    detail=(
-                        f"短期{memory_report.get('short', 0)}条 "
-                        f"中期{memory_report.get('medium', 0)}条 "
-                        f"长期{memory_report.get('long', 0)}条 "
-                        f"失效{memory_report.get('expired', 0)}条"
-                    ),
-                ))
-            except Exception as e:
-                logger.warning(f"分层记忆进化失败(非致命): {e}")
-            # 提取LLM分析关键信息
-            total_decisions = evolution.get("total_decisions", 0)
-            llm_detail = f"提取教训{lesson_count}条"
-            if total_decisions > 0:
-                llm_detail += f" 分析决策样本{total_decisions}条"
+            if is_style_mode:
+                llm_detail = "style_pools模式完成LLM复盘"
+            else:
+                lesson_count = extract_and_save_lessons(
+                    review_data,
+                    llm_analysis=llm_analysis,
+                    adaptive_data=adaptive_data,
+                )
+                evolution = run_decision_evolution_analysis()
+                memory_report = {}
+                try:
+                    from strategy.memory import TradeMemory
+                    with TradeMemory() as memory:
+                        memory_report = memory.consolidate_layers(
+                            date=result.date,
+                            lookback_days=10,
+                        )
+                    result.steps.append(StepResult(
+                        name="分层记忆进化", success=True,
+                        elapsed=time.time() - t0,
+                        detail=(
+                            f"短期{memory_report.get('short', 0)}条 "
+                            f"中期{memory_report.get('medium', 0)}条 "
+                            f"长期{memory_report.get('long', 0)}条 "
+                            f"失效{memory_report.get('expired', 0)}条"
+                        ),
+                    ))
+                except Exception as e:
+                    logger.warning(f"分层记忆进化失败(非致命): {e}")
+                # 提取LLM分析关键信息
+                total_decisions = evolution.get("total_decisions", 0)
+                llm_detail = f"提取教训{lesson_count}条"
+                if total_decisions > 0:
+                    llm_detail += f" 分析决策样本{total_decisions}条"
             # 如果有关键教训，添加摘要
             if llm_analysis and isinstance(llm_analysis, str):
                 # 取第一行作为摘要

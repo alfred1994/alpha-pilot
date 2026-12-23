@@ -237,10 +237,15 @@ def us_session_bounds(day: date) -> Optional[tuple[datetime, datetime]]:
 
 def _cn_trading_day(day: date) -> bool:
     # 复用原调度器已加载的权威日历或本地节假表，不在网页请求中启动慢速日历抓取。
+    import time as _time
     from scheduler import market_calendar as calendar
-    cache = calendar._trading_dates_cache
-    if cache is not None and calendar._cache_date == str(day.year):
-        return day.strftime("%Y%m%d") in cache
+    if calendar._trading_dates_cache is not None:
+        year_key = str(day.year)
+        entry = getattr(calendar, "_calendar_by_year", {}).get(year_key)
+        if entry and entry[0] and _time.monotonic() < entry[1]:
+            return day.strftime("%Y%m%d") in entry[0]
+        if calendar._trading_dates_cache and calendar._cache_date == year_key:
+            return day.strftime("%Y%m%d") in calendar._trading_dates_cache
     holidays = calendar._HOLIDAY_WEEKDAYS.get(day.year)
     if holidays is None:
         raise MarketError("calendar_unavailable", "A股当前年份交易日历不可用，暂停模拟成交")

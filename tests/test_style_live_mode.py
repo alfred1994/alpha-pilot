@@ -434,6 +434,48 @@ class IndustryMapTest(unittest.TestCase):
             self.assertEqual(industry_map.refresh_industry_map(["600000", "600001", "600002"], path, fetch=lambda c: results.pop(0)), 1)
             self.assertEqual(industry_map.load_industry_map(path), {"600000": self.BANK})
 
+    def test_max_fetch_prioritizes_leading_codes(self):
+        from data import industry_map
+        calls = []
+
+        def fetch(bs_codes):
+            calls.append(list(bs_codes))
+            return {"data": self.rows(("600036", self.BANK), ("000001", self.BANK))}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "industry_map.json")
+            added = industry_map.refresh_industry_map(
+                ["600036", "000001", "600000"], path, fetch=fetch, max_fetch=2
+            )
+            self.assertEqual(added, 2)
+            self.assertEqual(calls, [["sz.000001", "sh.600036"]])  # 先按输入优先级截取前2个，批内排序
+            self.assertNotIn("600000", industry_map.load_industry_map(path))
+
+    def test_cmd_style_shadow_runs_allocator_before_industry_refresh(self):
+        import main as main_mod
+        from data import industry_map
+        events = []
+        fake_client = SimpleNamespace(available=False)
+
+        def fake_allocator(date):
+            events.append(("allocator", date))
+            return {"status": "ok"}
+
+        def fake_refresh(codes, path=None, *, fetch=None, max_fetch=None):
+            events.append(("refresh", max_fetch, list(codes)))
+            return 0
+
+        with patch("data.hithink.HiThinkClient", return_value=fake_client), \
+             patch("strategy.style_shadow.run_daily", return_value={"status": "ok", "date": "2026-12-22"}), \
+             patch("strategy.style_allocator.run", side_effect=fake_allocator), \
+             patch("data.industry_map.live_codes", return_value=["600000"]), \
+             patch("data.industry_map.refresh_industry_map", side_effect=fake_refresh):
+            res = main_mod.cmd_style_shadow(SimpleNamespace())
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(events, [
+            ("allocator", "2026-12-22"),
+            ("refresh", industry_map.DAILY_REFRESH_BUDGET, ["600000"]),
+        ])
+
     def test_worker_relogins_after_session_drop_and_returns_partial_on_deadline(self):
         from data import history
 
@@ -570,6 +612,65 @@ class FastScanStyleModeTest(unittest.TestCase):
         plan = self.run_scan(account, held_days=5)
         self.assertFalse([o for o in plan.orders if o.action == "SELL"])
         self.assertTrue(plan.hold_reasons["600009"].startswith("HOLD_STYLE_HOLDING(5/"))
+
+
+class StyleReviewPipelineTest(unittest.TestCase):
+    def test_style_pools_skips_legacy_review_evolution_steps(self):
+        class FakeDB:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def save_review_snapshot(self, *args, **kwargs):
+                pass
+
+            def save_daily_snapshot(self, *args, **kwargs):
+                pass
+
+        class FakeBroker:
+            def get_positions(self):
+                return {}
+
+            def get_cash(self):
+                return 100000.0
+
+            def total_assets(self, prices=None):
+                return 100000.0
+
+        regime = SimpleNamespace(regime="sideways", confidence=0.5)
+        fake_directive = {
+            "version": "d1", "effective_date": "2026-12-23", "intent": "观望",
+            "params": {"top_k": 3, "min_score": 60},
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(pipeline, "CANDIDATE_SOURCE", "style_pools"))
+            stack.enter_context(patch("strategy.counterfactual.evaluate_candidate_outcomes", return_value={}))
+            stack.enter_context(patch("review.daily_review.run_daily_review", return_value={"text": "ok", "data": {}}))
+            stack.enter_context(patch("scheduler.trader_brief.build_daily_facts", return_value={}))
+            stack.enter_context(patch("data.database.Database", FakeDB))
+            stack.enter_context(patch("strategy.market_regime.get_regime_history", return_value=[regime]))
+            stack.enter_context(patch("strategy.directive.get_effective_trade_policy", return_value=None))
+            stack.enter_context(patch("execution.broker.get_broker_adapter", return_value=FakeBroker()))
+            llm_review = stack.enter_context(patch("review.llm_review.generate_llm_review", return_value="复盘摘要\n细节"))
+            directive = stack.enter_context(patch("strategy.directive.generate_and_save_strategy_directive", return_value=fake_directive))
+            lessons = stack.enter_context(patch("review.llm_review.extract_and_save_lessons"))
+            evolution = stack.enter_context(patch("review.llm_review.run_decision_evolution_analysis"))
+            adaptive = stack.enter_context(patch("strategy.adaptive.AdaptiveEngine"))
+            ab_test = stack.enter_context(patch("strategy.ab_test.ABTestManager"))
+            memory = stack.enter_context(patch("strategy.memory.TradeMemory"))
+            res = pipeline._run_review_impl()
+
+        llm_review.assert_called_once()
+        directive.assert_called_once()
+        lessons.assert_not_called()
+        evolution.assert_not_called()
+        adaptive.assert_not_called()
+        ab_test.assert_not_called()
+        memory.assert_not_called()
+        self.assertTrue(any(s.name == "旧版记忆与自适应" and s.success for s in res.steps))
+        self.assertTrue(any(s.name == "LLM复盘进化" and s.success for s in res.steps))
 
 
 if __name__ == "__main__":

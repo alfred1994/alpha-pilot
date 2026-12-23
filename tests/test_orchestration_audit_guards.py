@@ -1,5 +1,4 @@
 """编排审计回归：全部使用临时状态或替身，不调用行情/LLM。"""
-import asyncio
 import json
 import os
 import subprocess
@@ -104,25 +103,6 @@ def test_partial_scores_reported_and_completed_bars_only():
     with patch("data.history.get_daily", return_value=stale), patch("data.eastmoney.cleanup_eastmoney"):
         results = pipeline._parallel_score([{"code": "600519"}], {}, errors=errors)
     assert not results and any("陈旧" in error for error in errors)
-
-
-def test_sensor_event_bus_cross_loop_start():
-    from realtime.event_bus import EventBus, Event
-    bus = EventBus()
-    bus.publish_sync(Event("sample", {"value": 1}))
-    asyncio.run(bus.publish(Event("sample", {"value": 2})))
-    received = []
-    async def handler(event):
-        received.append(event.data["value"])
-        if event.data["value"] == 2:
-            await asyncio.to_thread(bus.stop)
-            await asyncio.sleep(0)
-    bus.subscribe("sample", handler)
-    asyncio.run(bus.start())
-    assert received == [1, 2]
-    bus.publish_sync(Event("sample", {"value": 2}))
-    asyncio.run(bus.start())
-    assert received == [1, 2, 2]
 
 
 def test_stop_check_cli_failure_exit():

@@ -152,10 +152,28 @@ def test_run_review_wires_performance_benchmark_regime():
                 "market_regime": "bear",
                 "created_at": "2026-09-11T14:30:00",
             })
+            replay_id = db.insert_trade({
+                "code": "600000", "name": "浦发银行", "action": "SELL",
+                "price": 8.0, "shares": 100, "pnl": -200.0, "pnl_pct": -0.20,
+                "market_regime": "bear",
+                "created_at": "2026-09-11T14:40:00",
+            })
+            db.conn.execute("UPDATE trades SET is_replay = 1 WHERE id = ?", (replay_id,))
+            db.insert_trade({
+                "code": "600036", "name": "招商银行", "action": "SELL",
+                "price": 35.0, "shares": 100, "pnl": 500.0, "pnl_pct": 0.15,
+                "market_regime": "future_leak",
+                "created_at": "2026-09-15T14:00:00",
+            })
             db.conn.execute(
                 "INSERT INTO candidate_outcomes (observation_key, scan_id, observation_date,"
                 " observed_at, code, regime, net_return_5d) VALUES (?,?,?,?,?,?,?)",
                 ("k1", "s1", "2026-09-08", "2026-09-08T15:00:00", "600519", "bull", 0.04),
+            )
+            db.conn.execute(
+                "INSERT INTO candidate_outcomes (observation_key, scan_id, observation_date,"
+                " observed_at, code, regime, net_return_5d) VALUES (?,?,?,?,?,?,?)",
+                ("k_future", "s2", "2026-09-15", "2026-09-15T15:00:00", "600036", "future_leak", 0.09),
             )
             db.conn.commit()
 
@@ -183,8 +201,20 @@ def test_run_review_wires_performance_benchmark_regime():
             "trades 分环境: bear 胜率0%",
         )
         assert_true(
+            result.regime_attribution["trades_by_regime"].get("bear", {}).get("trades") == 1,
+            "is_replay=1 成交未混入 bear 归因",
+        )
+        assert_true(
+            "future_leak" not in result.regime_attribution["trades_by_regime"],
+            "晚于 as_of 的未来交易未混入 trades_by_regime",
+        )
+        assert_true(
             result.regime_attribution["candidates_by_regime"].get("bull", {}).get("samples") == 1,
             "candidate_outcomes 分环境聚合生效",
+        )
+        assert_true(
+            "future_leak" not in result.regime_attribution["candidates_by_regime"],
+            "晚于 as_of 的未来候选样本未混入 candidates_by_regime",
         )
 
         with open(os.path.join(review_dir, "review_2026-09-11.json"), "r", encoding="utf-8") as f:

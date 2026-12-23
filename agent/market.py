@@ -60,16 +60,28 @@ class MarketData:
                              "sec_type": str(r.get("sec_type") or "")})
         except Exception as exc:  # noqa: BLE001
             logger.warning("KT 行情失败，回退腾讯: %s", type(exc).__name__)
-        if rows:
+        got = set()
+        for r in rows:
+            if r.get("code"):
+                got.add(str(r["code"]))
+            if r.get("symbol"):
+                got.add(str(r["symbol"]).lower())
+        missing = [s for s in symbols if str(s).lower() not in got] if rows else list(symbols)
+        if not missing:
             return rows
         try:
             from data.realtime import get_realtime
-            for q in get_realtime(symbols):
+            fetched = (get_realtime(missing) if len(missing) <= 80
+                       else [q for i in range(0, len(missing), 80) for q in get_realtime(missing[i:i + 80])])
+            for q in fetched:
                 rows.append({"code": q.code, "name": q.name, "price": _f(q.price), "close_prev": _f(q.close_prev),
                              "open": _f(q.open), "high": _f(q.high), "low": _f(q.low), "volume": _f(q.volume),
                              "amount": (_f(q.amount) or 0) * 10000, "timestamp": q.timestamp, "symbol": "", "sec_type": ""})
         except Exception as exc:  # noqa: BLE001
-            logger.warning("腾讯行情失败: %s", type(exc).__name__)
+            if len(missing) < len(symbols):
+                logger.warning("腾讯行情补拉失败(%d只): %s", len(missing), type(exc).__name__)
+            else:
+                logger.warning("腾讯行情失败: %s", type(exc).__name__)
         return rows
 
     def _finish(self, row: dict, now) -> dict:
@@ -142,16 +154,17 @@ class MarketData:
 
     def _load_history(self, codes: List[str]):
         import datetime as dt
+        import pandas as pd
         ad = self._adjusted()
         try:
             with closing(ad.connect(self.adjusted_db, readonly=True)) as conn:
                 last = conn.execute("SELECT MAX(date) FROM bars").fetchone()[0]
-            start = (dt.date.fromisoformat(last) - dt.timedelta(days=45)).isoformat()
+            start = (dt.date.fromisoformat(last) - dt.timedelta(days=130)).isoformat()
             panel = ad.load_panel(start, last, codes=codes, db_path=self.adjusted_db)
         except (FileNotFoundError, sqlite3.Error, TypeError, ValueError) as exc:
             logger.warning("日线历史不可用: %s", type(exc).__name__)
             panel = {}
-        close, amount = panel.get("close"), panel.get("amount")
+        close, amount, high, low = panel.get("close"), panel.get("amount"), panel.get("high"), panel.get("low")
         for code in codes:
             self._history[code] = {}
             if close is None or code not in close.columns:
@@ -159,27 +172,67 @@ class MarketData:
             series = close[code].dropna()
             if len(series) < 21:
                 continue
+            last_px = float(series.iloc[-1])
             daily = series.pct_change().dropna().iloc[-20:]
+            win60 = series.iloc[-60:]
+            lo60, hi60 = float(win60.min()), float(win60.max())
+            pos60 = 50.0 if hi60 == lo60 else (last_px - lo60) / (hi60 - lo60) * 100
+            ma20 = float(series.iloc[-20:].mean())
+            ma20_bias = (last_px / ma20 - 1) * 100 if ma20 > 0 else None
+            atr_pct = None
+            if high is not None and low is not None and code in high.columns and code in low.columns and last_px > 0:
+                h_s = high[code].reindex(series.index)
+                l_s = low[code].reindex(series.index)
+                prev_c = series.shift(1)
+                tr = pd.concat([h_s - l_s, (h_s - prev_c).abs(), (l_s - prev_c).abs()], axis=1).max(axis=1).dropna().iloc[-14:]
+                if len(tr) >= 1:
+                    atr_pct = float(tr.mean() / last_px * 100)
             self._history[code] = {
-                "ret5": float(series.iloc[-1] / series.iloc[-6] - 1) * 100,
-                "ret20": float(series.iloc[-1] / series.iloc[-21] - 1) * 100,
+                "ret5": float(last_px / series.iloc[-6] - 1) * 100,
+                "ret20": float(last_px / series.iloc[-21] - 1) * 100,
                 "vol20": float(daily.std()) * 100,
+                "pos60": float(pos60),
+                "ma20_bias": float(ma20_bias) if ma20_bias is not None else None,
+                "atr_pct": atr_pct,
                 "avg_amount20": float(amount[code].dropna().iloc[-20:].mean()) if amount is not None and code in amount.columns else None,
                 "last_date": str(series.index[-1]),
             }
 
     def closes(self, codes: List[str], start: str, end: str) -> Dict[str, list]:
-        """事后评估用：{code: [(date, 复权收盘, 不复权收盘)]}，按日期升序；日线库读不到返回空。"""
+        """事后评估用：{code: [(date, 复权收盘, 不复权收盘, 不复权最低, 不复权最高)]}，按日期升序；日线库读不到返回空。"""
+        codes = list(dict.fromkeys(str(c) for c in codes))
+        if not codes:
+            return {}
+        sql = (f"SELECT code, date, close * factor, close, low, high FROM bars "
+               f"WHERE date>=? AND date<=? AND code IN ({','.join('?' * len(codes))}) ORDER BY code, date")
         try:
-            panel = self._adjusted().load_panel(start, end, codes=list(codes), db_path=self.adjusted_db)
+            with closing(self._adjusted().connect(self.adjusted_db, readonly=True)) as conn:
+                rows = conn.execute(sql, (start, end, *codes)).fetchall()
         except (FileNotFoundError, sqlite3.Error, ValueError) as exc:
             logger.warning("日线收盘序列不可用: %s", type(exc).__name__)
             return {}
-        adj, raw = panel.get("close"), panel.get("raw_close")
-        if adj is None or raw is None:
+        out: Dict[str, list] = {}
+        for code, d, adj, raw, low, high in rows:
+            if any(v is None or not math.isfinite(float(v)) for v in (adj, raw, low, high)):
+                continue
+            out.setdefault(str(code), []).append((str(d), float(adj), float(raw), float(low), float(high)))
+        return out
+
+    def hs300_trend(self, upto: str) -> dict:
+        """沪深300 截至昨收的中期趋势：ret5 / ret20 / ma20_bias(%)；样本不足 21 根返回 {}。"""
+        hist = self.hs300_closes(upto)
+        items = [(d, float(v)) for d, v in sorted(hist.items()) if d < upto and v and math.isfinite(float(v))]
+        if len(items) < 21:
             return {}
-        return {c: [(str(d), float(v), float(raw.at[d, c])) for d, v in adj[c].dropna().items() if raw.at[d, c] == raw.at[d, c]]
-                for c in codes if c in adj.columns}
+        vals = [v for _, v in items]
+        last = vals[-1]
+        ma20 = sum(vals[-20:]) / 20.0
+        return {
+            "ret5": (last / vals[-6] - 1) * 100 if vals[-6] > 0 else None,
+            "ret20": (last / vals[-21] - 1) * 100 if vals[-21] > 0 else None,
+            "ma20_bias": (last / ma20 - 1) * 100 if ma20 > 0 else None,
+            "last_date": items[-1][0],
+        }
 
     def hs300_closes(self, end: str) -> Dict[str, float]:
         """沪深300 日收盘 {date: close}（截至 end）；取不到返回空，调用方据此推迟评估而不是写入缺失基准。"""

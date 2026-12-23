@@ -10,6 +10,7 @@
 数据源: Baostock 交易日历，本地缓存
 ====================================================================
 """
+import time
 from datetime import datetime, timedelta, time as dt_time, timezone
 from typing import Optional, List
 from scheduler import logger
@@ -25,6 +26,8 @@ def _now_bj() -> datetime:
 # 本地缓存
 _trading_dates_cache: set = None
 _cache_date: str = None
+DEGRADED_CACHE_TTL_SECONDS = 300
+_calendar_by_year: dict = {}
 
 # A股交易所节假日休市表（仅列工作日休市；周末由工作日兜底层自然排除）。
 # 仅作降级用，权威口径仍是 Baostock 交易日历；表外年份自动退回
@@ -57,6 +60,15 @@ _HOLIDAY_WEEKDAYS: dict = {
         "0619",                                    # 端午(6/19-6/21)
         "0925",                                    # 中秋(9/25-9/27)
         "1001", "1002", "1005", "1006", "1007", "1008",  # 国庆(10/1-10/8)
+    },
+    2027: {
+        "0101",                                    # 元旦
+        "0205", "0208", "0209", "0210", "0211", "0212",  # 春节(除夕至初七工作日)
+        "0405",                                    # 清明
+        "0503", "0504", "0505",                    # 劳动节
+        "0609", "0610", "0611",                    # 端午
+        "0915", "0916", "0917",                    # 中秋
+        "1001", "1004", "1005", "1006", "1007",    # 国庆
     },
 }
 
@@ -97,9 +109,15 @@ def _load_trading_calendar(year: int = None, timeout: int = None) -> set:
     if year is None:
         year = _now_bj().year
 
+    if _trading_dates_cache is None:
+        _calendar_by_year.clear()
+
     cache_key = str(year)
-    if _trading_dates_cache is not None and _cache_date == cache_key:
-        return _trading_dates_cache
+    cached = _calendar_by_year.get(cache_key)
+    if cached is not None and time.monotonic() < cached[1]:
+        _trading_dates_cache = cached[0]
+        _cache_date = cache_key
+        return cached[0]
 
     try:
         from data.history import query_baostock_trade_dates
@@ -115,6 +133,7 @@ def _load_trading_calendar(year: int = None, timeout: int = None) -> set:
                 # row = [calendar_date, is_trading_day]
                 if row[1] == "1":
                     dates.add(row[0].replace("-", ""))
+            _calendar_by_year[cache_key] = (dates, float("inf"))
             _trading_dates_cache = dates
             _cache_date = cache_key
             logger.info(f"交易日历加载完成: {len(dates)}个交易日 (Baostock)")
@@ -122,10 +141,12 @@ def _load_trading_calendar(year: int = None, timeout: int = None) -> set:
     except Exception as e:
         logger.error(f"交易日历加载失败: {e}")
 
-    # 降级: 工作日视为交易日 + 本地节假日表剔除(不准确但可用)
-    _trading_dates_cache = _fallback_calendar_with_holidays(year)
+    # 降级: 工作日视为交易日 + 本地节假日表剔除(带TTL, 避免长驻进程永久锁死)
+    fallback_dates = _fallback_calendar_with_holidays(year)
+    _calendar_by_year[cache_key] = (fallback_dates, time.monotonic() + DEGRADED_CACHE_TTL_SECONDS)
+    _trading_dates_cache = fallback_dates
     _cache_date = cache_key
-    return _trading_dates_cache
+    return fallback_dates
 
 
 def _generate_fallback_calendar(year: int) -> set:

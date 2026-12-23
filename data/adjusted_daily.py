@@ -35,7 +35,7 @@ logger = logging.getLogger("data.adjusted_daily")
 ADJUSTED_DAILY_DB = os.environ.get("ADJUSTED_DAILY_DB", os.path.join(DATA_DIR, "adjusted_daily.db"))
 DUMP_DIR = os.path.join(DATA_DIR, "market_dumps")
 # 沪深主板与创业板普通股；科创板、北交所无交易权限，不纳入。
-ELIGIBLE_CODE = r"^(?:00[0-3]|30[01]|60[0-35])\d{3}$"
+ELIGIBLE_CODE = r"^(?:00[0-3]|30[0-2]|60[0-35])\d{3}$"
 CHINEXT_20PCT_SINCE = "2020-08-24"
 LIMIT_TOLERANCE = 0.012
 ALLOWED_DUMP_HOST_SUFFIX = ".thsi.cn"
