@@ -273,13 +273,15 @@ def cmd_adjusted_daily_sync(args):
 
 
 def cmd_lottery(args):
-    """体彩 NBA 纸面验证：出单 / 采集结算 / 导入历史账本（不下单）。"""
+    """体彩 NBA 纸面验证：出单 / 采集结算 / 导入历史账本 / 自学习训练（不下单）。"""
     from lottery import jobs
     try:
         if args.lottery_import:
             result = jobs.import_ledger(args.lottery_import)
             if result["pending_days"]:
                 result["capture"] = jobs.run_capture(days=result["pending_days"])
+        elif args.lottery_train:
+            result = jobs.run_train()
         elif args.lottery_picks:
             result = jobs.run_picks(day=args.lottery_date)
         else:
@@ -1075,6 +1077,7 @@ def main():
     group.add_argument("--lottery-picks", action="store_true", help="体彩NBA：抓盘口并在截止前记录纸面注单（不下单）")
     group.add_argument("--lottery-capture", action="store_true", help="体彩NBA：采集收盘国际线与比分并结算纸面注单")
     group.add_argument("--lottery-import", metavar="LEDGER_CSV", default=None, help="体彩NBA：导入 nba-prediction-lab 的 ledger.csv")
+    group.add_argument("--lottery-train", action="store_true", help="体彩NBA：刷新球队/球员画像并执行 ML 概率校准评估（只读纸面）")
     parser.add_argument("--lottery-date", default=None, help="体彩任务的竞彩销售日 YYYY-MM-DD，默认今天/最近两天")
     group.add_argument("--db-vacuum", action="store_true", help="DB维护时执行VACUUM回收空间（建议每周一次）")
     group.add_argument("--shadow-report", action="store_true", help="查看影子策略排行榜与晋级候选(JSON)")
@@ -1187,7 +1190,8 @@ def main():
 
     # 纯净 JSON 输出模式，用于 agent/Web API 对接，静默所有调试与欢迎语输出
     is_silent = (getattr(args, "agent_status", False) or getattr(args, "crash_info", False)
-                 or getattr(args, "resolve_crash", False) or args.ml_baseline or args.factor_research
+                 or getattr(args, "resolve_crash", False) or getattr(args, "lottery_train", False)
+                 or args.ml_baseline or args.factor_research
                  or args.research_audit or args.research_compare or args.research_report)
     if is_silent:
         logging.getLogger().setLevel(logging.WARNING)
@@ -1307,7 +1311,7 @@ def main():
         result = cmd_style_shadow_report(args)
     elif args.style_allocation_rollback:
         result = cmd_style_allocation_rollback(args)
-    elif args.lottery_picks or args.lottery_capture or args.lottery_import:
+    elif args.lottery_picks or args.lottery_capture or args.lottery_import or args.lottery_train:
         result = cmd_lottery(args)
     elif args.web:
         cmd_web(args)

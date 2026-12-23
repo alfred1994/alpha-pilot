@@ -12,7 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
-from lottery import injuries, signals, stats
+from lottery import injuries, learning, recommend, signals, stats, store
 from lottery.sources import now_beijing
 from lottery.teams import KEY2CN
 from web.api_errors import unavailable
@@ -115,6 +115,10 @@ def _leg_latest(game: Optional[dict], market: Optional[str], side: Optional[str]
     latest = (game or {}).get("jc_latest")
     if not latest:
         return None, None
+    if market == "胜负":
+        odds = latest.get("jc_ml_odds") or [None, None]
+        sp = odds[0] if side == "主" else odds[1] if side == "客" else None
+        return 0.0, sp
     if market == "让分":
         odds = latest.get("jc_odds") or [None, None]
         sp = odds[0] if side == "主" else odds[1] if side == "客" else None
@@ -191,6 +195,8 @@ def lottery_summary():
             rows = _all_picks(conn)
             stored = _stored_tickets(conn)
             last_game_day = conn.execute("SELECT MAX(sale_date) FROM games").fetchone()[0]
+            ai_plans = store.get_ai_plans(conn)
+            ml_info = learning.ml_learning_status(conn)
         tickets, research = _research_view(rows, stored)
         strategies = []
         for key in SUMMARY_STRATEGIES:
@@ -226,6 +232,8 @@ def lottery_summary():
             "injury_groups": injury_groups,
             "stop_rules": stats.stop_status([r for r in research if r["strategy"] == "sharp"]),
             "curve": stats.curve(curve_rows),
+            "ai_plan_summary": recommend.summarize_ai_plans(ai_plans),
+            "ml_learning": ml_info,
             "thresholds": {
                 "min_ev": signals.MIN_EV, "max_picks_per_day": signals.MAX_PICKS_PER_DAY,
                 "late_window_minutes": signals.LATE_WINDOW_MINUTES,
@@ -264,6 +272,8 @@ def lottery_games(sale_date: Optional[date] = None):
             if _has_table(conn, "injury_reports"):
                 from lottery.store import injury_history
                 history = injury_history(conn, {team for g in games for team in (g["home"], g["away"])})
+            rec_plan = recommend.build_buyable_plans(conn, day, now)
+            insights = recommend.evaluate_game_insights(conn, day, games, snapshots, now)
         out = []
         for game in games:
             key = (game["home"], game["away"])
@@ -272,10 +282,20 @@ def lottery_games(sale_date: Optional[date] = None):
             snap = picked[-1] if picked else {}
             buy_end = injuries.parse_time(game.get("buy_end"))
             # 停售后竞彩页面上的盘口买不到：“最新竞彩”只取停售前的快照
-            jc_snaps = [s for s in snaps if s["source"] in ("picks", "track") and s.get("jc_line") is not None
+            jc_snaps = [s for s in snaps if s["source"] in ("picks", "track")
+                        and (s.get("jc_line") is not None or s.get("jc_total") is not None or s.get("jc_sp_ml_home") is not None)
                         and _before(s, buy_end)]
             latest = jc_snaps[-1] if jc_snaps else {}
             started = _started(game.get("tip_at"), now) or game.get("home_score") is not None
+            insight = insights.get(key) or {}
+            jc_ml_odds = ([snap.get("jc_sp_ml_home"), snap.get("jc_sp_ml_away")]
+                          if (snap.get("jc_sp_ml_home") is not None or snap.get("jc_sp_ml_away") is not None)
+                          else insight.get("jc_ml_odds"))
+            single_ml = (bool(snap["single_ml"]) if snap.get("single_ml") is not None
+                         else insight.get("single_ml"))
+            latest_ml_odds = ([latest.get("jc_sp_ml_home"), latest.get("jc_sp_ml_away")]
+                              if latest and (latest.get("jc_sp_ml_home") is not None or latest.get("jc_sp_ml_away") is not None)
+                              else None)
             item = {
                 "matchnum": game.get("matchnum"), "home": game.get("home_cn") or KEY2CN.get(game["home"]),
                 "away": game.get("away_cn") or KEY2CN.get(game["away"]), "tip_at": game.get("tip_at"),
@@ -285,17 +305,24 @@ def lottery_games(sale_date: Optional[date] = None):
                 "home_score": game.get("home_score"), "away_score": game.get("away_score"),
                 "jc_line": snap.get("jc_line"), "jc_odds": [snap.get("jc_sp_home"), snap.get("jc_sp_away")],
                 "jc_total": snap.get("jc_total"), "jc_total_odds": [snap.get("jc_sp_over"), snap.get("jc_sp_under")],
+                "jc_ml_odds": jc_ml_odds,
+                "single_ml": single_ml,
                 "jc_latest": ({"captured_at": latest.get("captured_at"), "jc_line": latest.get("jc_line"),
                                "jc_odds": [latest.get("jc_sp_home"), latest.get("jc_sp_away")],
                                "jc_total": latest.get("jc_total"),
-                               "jc_total_odds": [latest.get("jc_sp_over"), latest.get("jc_sp_under")]}
+                               "jc_total_odds": [latest.get("jc_sp_over"), latest.get("jc_sp_under")],
+                               "jc_ml_odds": latest_ml_odds,
+                               "single_ml": None if latest.get("single_ml") is None else bool(latest["single_ml"])}
                               if latest and latest is not snap else None),
                 "single_spread": None if snap.get("single_spread") is None else bool(snap["single_spread"]),
                 "single_total": None if snap.get("single_total") is None else bool(snap["single_total"]),
                 "ref_provider": snap.get("ref_provider"), "ref_line": snap.get("ref_line"), "ref_total": snap.get("ref_total"),
+                "ref_ml_home_prob": snap.get("ref_ml_home_prob") if snap.get("ref_ml_home_prob") is not None else insight.get("ref_ml_home_prob"),
                 "close_ref_line": game.get("close_ref_line"),
                 "close_ref_total": game.get("close_ref_total"),
                 "captured_at": snap.get("captured_at"),
+                "style_note": insight.get("style_note") or "",
+                "risk_tags": insight.get("risk_tags") or [],
                 "timeline": _timeline(snaps, game.get("tip_at"), game.get("buy_end")),
                 "injuries": _game_injuries(game, snap or (snaps[0] if snaps else {}), history, now),
                 "analysis": None, "picks": [],
@@ -323,6 +350,7 @@ def lottery_games(sale_date: Optional[date] = None):
                 "prev_sale_date": prev_day, "next_sale_date": next_day, "games": out,
                 "day_summary": day_summary, "tickets": public_tickets,
                 "parlay_recommendations": public_tickets,
+                "recommended_plan": rec_plan,
                 "thresholds": {"min_ev": signals.MIN_EV}, "disclaimer": DISCLAIMER}
     except Exception:
         return unavailable()
@@ -450,11 +478,15 @@ def lottery_health():
             movement = _jc_movement(conn, now_beijing())
             injury_reports = conn.execute("SELECT COUNT(*), MAX(captured_at) FROM injury_reports").fetchone() \
                 if _has_table(conn, "injury_reports") else (0, None)
+            ai_plans = store.get_ai_plans(conn)
+            ml_info = learning.ml_learning_status(conn)
         return {"success": True, "available": True, "jobs": jobs, "latest_snapshot_at": latest,
                 "single_bet_7d": {"snapshots": single[0] or 0, "spread_open": single[1] or 0, "total_open": single[2] or 0},
                 "reference_coverage_7d": {"snapshots": coverage[0] or 0, "with_reference": coverage[1] or 0},
                 "jc_movement_30d": movement,
                 "injuries": {"reports": injury_reports[0] or 0, "latest_change_at": injury_reports[1]},
+                "ai_plan_summary": recommend.summarize_ai_plans(ai_plans),
+                "ml_learning": ml_info,
                 "sources": [{"name": "竞彩盘口", "detail": "500.com 竞彩篮球（官方 SP 镜像），16:00 出单后每 30 分钟跟踪到停售"},
                             {"name": "国际盘口与赛果", "detail": "ESPN 计分板内嵌盘口（通常为 DraftKings）"},
                             {"name": "伤停名单", "detail": "ESPN 伤停名单（汇总自球队与联盟伤停报告），名单变化时记录"}]}

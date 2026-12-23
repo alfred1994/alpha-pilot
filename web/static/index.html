@@ -19,7 +19,7 @@
     <link rel="stylesheet" href="css/styles.css?v=2026100901">
     <link rel="stylesheet" href="css/research.css?v=2026100901">
     <link rel="stylesheet" href="css/console.css?v=2026100901">
-    <link rel="stylesheet" href="css/lottery.css?v=2026122201">
+    <link rel="stylesheet" href="css/lottery.css?v=2026122301">
 </head>
 <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -276,6 +276,7 @@
                     <article class="card"><div class="section-heading compact"><div><span class="eyebrow">当前门槛</span><h2>入选条件</h2></div></div><div class="fact-list lottery-facts" id="lottery-thresholds"><div class="empty-state">等待参数</div></div></article>
                 </div>
                 <article class="card"><div class="section-heading compact"><div><span class="eyebrow">单位：注（1 注 = 1% 本金）</span><h2>累计纸面盈亏</h2></div></div><p class="chart-status" id="lottery-curve-status" role="status">等待数据</p><div class="chart-container" id="lottery-curve"></div></article>
+                <article class="card"><div class="section-heading compact"><div><span class="eyebrow">AI 高胜率独立账本</span><h2>AI 高胜率方案实绩</h2></div></div><div class="fact-list lottery-facts" id="lottery-ai-summary"><div class="empty-state">等待账本</div></div></article>
                 <article class="card"><div class="section-heading compact"><div><span class="eyebrow">分策略 · 分玩法</span><h2>对照表</h2></div></div><div class="table-wrap"><table><caption>各策略已公开纸面注单统计</caption><thead><tr><th scope="col">策略</th><th scope="col">玩法</th><th scope="col">注数</th><th scope="col">赢-输-走</th><th scope="col">命中率</th><th scope="col">保本命中率</th><th scope="col">盈亏</th><th scope="col">收益率</th><th scope="col">平均收盘价差</th></tr></thead><tbody id="lottery-strategy-rows"></tbody></table></div></article>
                 <article class="card"><div class="section-heading compact"><div><span class="eyebrow">出单时的伤停标签 · 只做对照，不参与选单</span><h2>伤停分组对照</h2></div></div><p class="research-note">“24 小时内伤停更新”指双方任一伤停条目在出单前 24 小时内有更新；“有出战成疑球员”指双方有状态不是缺阵/停赛的球员，这类球员是否出战通常在竞彩停售后才确定。标签上线前的注单不计入。</p><div class="table-wrap"><table><caption>按伤停标签分组的纸面注单统计</caption><thead><tr><th scope="col">策略</th><th scope="col">分组</th><th scope="col">注数</th><th scope="col">命中率</th><th scope="col">收益率</th><th scope="col">平均收盘价差</th></tr></thead><tbody id="lottery-injury-rows"></tbody></table></div></article>
             </section>
@@ -298,6 +299,7 @@
                     <article class="metric-card"><span>待结算</span><strong id="lottery-day-pending">-</strong><small id="lottery-day-pending-note">赛后自动补比分和输赢</small></article>
                 </section>
                 <p class="research-note" id="lottery-day-note" hidden></p>
+                <div id="lottery-ai-plan-box" class="card lottery-ai-plan" style="display:none; margin: 16px 0;"></div>
                 <div id="lottery-games-parlay-box" class="card" style="display:none; margin: 16px 0;"></div>
                 <div id="lottery-slip-box" class="card lottery-slip" style="display:none; margin: 16px 0;"></div>
                 <div class="lottery-legend" aria-label="标签说明">
@@ -334,6 +336,7 @@
                     </div></article>
                     <article class="card"><div class="section-heading compact"><div><span class="eyebrow">数据源与任务</span><h2>数据健康</h2></div></div><div class="fact-list lottery-facts" id="lottery-health-list"><div class="empty-state">正在读取</div></div></article>
                 </div>
+                <article class="card"><div class="section-heading compact"><div><span class="eyebrow">经验贝叶斯 · Walk-Forward 晋级</span><h2>AI 自学习模型与球队卡盘画像</h2></div></div><div class="fact-list lottery-facts" id="lottery-ml-status"><div class="empty-state">正在读取</div></div></article>
                 <article class="card"><div class="section-heading compact"><div><span class="eyebrow">页面上的词</span><h2>术语说明</h2></div></div><div class="fact-list lottery-facts lottery-glossary">
                     <div><strong>竞彩销售日</strong><p>竞彩的期号日期。NBA 在美国当晚比赛，北京时间通常是次日上午开赛，所以 11-05 销售日的场次在 11-06 上午开打。</p></div>
                     <div><strong>竞彩让分 / 国际盘</strong><p>都写成“某队 ±分数”：负数是让分，正数是受让。国际盘取 ESPN 内嵌的盘口（通常为 DraftKings），只用来衡量竞彩价格贵还是便宜。</p></div>
@@ -363,6 +366,6 @@
         </div>
     </div>
 
-    <script src="js/app.js?v=2026122201" type="module"></script>
+    <script src="js/app.js?v=2026122301" type="module"></script>
 </body>
 </html>

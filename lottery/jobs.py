@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Callable, Dict, List, Optional
 
-from lottery import injuries, signals, sources, store
+from lottery import injuries, learning, recommend, signals, sources, store
 
 logger = logging.getLogger("lottery.jobs")
 
@@ -26,12 +26,27 @@ def _stamp(now: datetime) -> str:
 
 def _merge_ref(games: List[dict], espn: List[dict]) -> List[dict]:
     by_teams = {(item["home"], item["away"]): item for item in espn}
+    ref_fields = (
+        "ref_provider", "ref_line", "ref_total", "ref_details", "state",
+        "ref_ml_home_prob", "ref_open_line", "ref_open_total",
+        "home_quarters", "away_quarters", "box_stats", "leaders",
+    )
     merged = []
     for game in games:
         ref = by_teams.get((game["home"], game["away"]), {})
-        merged.append({**game, **{key: ref.get(key) for key in
-                                  ("ref_provider", "ref_line", "ref_total", "ref_details", "state")}})
+        merged.append({**game, **{key: ref.get(key) for key in ref_fields}})
     return merged
+
+
+def _fetch_jc_merged(fetch_jc: Callable, day: str) -> List[dict]:
+    spread_rows = fetch_jc(day, sources.PLAY_SPREAD)
+    total_rows = fetch_jc(day, sources.PLAY_TOTAL)
+    try:
+        moneyline_rows = fetch_jc(day, sources.PLAY_MONEYLINE) or []
+    except Exception as exc:  # noqa: BLE001 - 胜负独赢玩法异常不影响让分/大小分主流程
+        logger.warning("竞彩胜负(274)获取失败: %s", type(exc).__name__)
+        moneyline_rows = []
+    return sources.merge_jc(spread_rows, total_rows, moneyline_rows)
 
 
 def _still_open(game: dict, now: datetime) -> bool:
@@ -95,7 +110,7 @@ def run_picks(*, day: str = None, now: datetime = None, db_path: str = None,
     with store.session(db_path) as conn:
         run_id = store.start_run(conn, "picks")
         try:
-            games = sources.merge_jc(fetch_jc(day, sources.PLAY_SPREAD), fetch_jc(day, sources.PLAY_TOTAL))
+            games = _fetch_jc_merged(fetch_jc, day)
             if not games:
                 store.finish_run(conn, run_id, "ok", f"{day} 竞彩无 NBA 场次")
                 return {"status": "ok", "date": day, "games": 0, "new_picks": 0}
@@ -119,10 +134,16 @@ def run_picks(*, day: str = None, now: datetime = None, db_path: str = None,
                        for game in open_games for item in signals.full_card(game)]
             added = _record(conn, day, chosen, injury_items, now)
             _sync_research(conn)
+            try:
+                ai_plans_added = recommend.record_ai_plans(conn, day, "open", now)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("AI 推荐方案记录失败: %s", type(exc).__name__)
+                ai_plans_added = 0
             new, new_full = added.get(signals.STRATEGY, 0), added.get(signals.FULL_CARD_STRATEGY, 0)
             summary = {"status": "ok", "date": day, "games": len(games), "with_ref": sum(g.get("ref_line") is not None for g in games),
                        "open_games": len(open_games), "new_picks": new, "picks_today": already + new,
                        "new_full_card": new_full, "full_card_today": store.count_picks(conn, day, signals.FULL_CARD_STRATEGY),
+                       "ai_plans_added": ai_plans_added,
                        "injuries_available": injury_items is not None, "injury_teams_changed": injury_changed}
             store.finish_run(conn, run_id, "ok", json.dumps(summary, ensure_ascii=False))
             return summary
@@ -175,7 +196,7 @@ def run_capture(*, now: datetime = None, db_path: str = None, days: List[str] = 
                 track: Dict[tuple, dict] = {}
                 if any(_still_open(game, now) for game in day_games.values()) and _track_due(conn, day, now):
                     try:
-                        jc = sources.merge_jc(fetch_jc(day, sources.PLAY_SPREAD), fetch_jc(day, sources.PLAY_TOTAL))
+                        jc = _fetch_jc_merged(fetch_jc, day)
                         # 同一销售日停售时间不一（个别场次次日上午才停售）：只跟踪仍在销售的场次，
                         # 已停售场次在竞彩页面上的盘口买不到，不记为竞彩快照
                         track = {(g["home"], g["away"]): g for g in _merge_ref(jc, espn)
@@ -193,12 +214,19 @@ def run_capture(*, now: datetime = None, db_path: str = None, days: List[str] = 
                     if key not in day_games:
                         continue
                     update = {"home": item["home"], "away": item["away"], "state": item["state"]}
-                    if item["state"] == "pre" and (item["ref_line"] is not None or item["ref_total"] is not None):
+                    if item["state"] == "pre" and (
+                        item["ref_line"] is not None or item["ref_total"] is not None
+                        or item.get("ref_ml_home_prob") is not None
+                    ):
                         if key not in track:  # 跟踪快照已含同一时刻的国际线
                             store.add_snapshot(conn, day, item, "capture", captured_at=captured)
                         update.update(close_ref_line=item["ref_line"], close_ref_total=item["ref_total"],
+                                      close_ref_ml_home_prob=item.get("ref_ml_home_prob"),
                                       close_captured_at=captured)
                         closed += 1
+                    for extra in ("home_quarters", "away_quarters", "box_stats", "leaders"):
+                        if item.get(extra) is not None:
+                            update[extra] = item[extra]
                     if item["completed"]:
                         update.update(home_score=item["home_score"], away_score=item["away_score"])
                     store.upsert_game(conn, day, update)
@@ -208,6 +236,10 @@ def run_capture(*, now: datetime = None, db_path: str = None, days: List[str] = 
                     already = store.count_picks(conn, day, signals.LATE_STRATEGY)
                     chosen = [(signals.LATE_STRATEGY, item) for item in signals.select_picks(late, already=already)]
                     new_late += _record(conn, day, chosen, injury_items, now).get(signals.LATE_STRATEGY, 0)
+                    try:
+                        recommend.record_ai_plans(conn, day, "late", now)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("停售前 AI 推荐方案记录失败: %s", type(exc).__name__)
             settled = settle(conn)
             summary = {"status": "ok", "days": days, "games_updated": touched, "close_lines": closed, "settled": settled,
                        "tracked": tracked, "jc_errors": jc_errors, "espn_errors": espn_errors, "new_late_picks": new_late,
@@ -282,7 +314,21 @@ def settle(conn) -> int:
                      (result, pnl, row["home_score"], row["away_score"], close_ref, clv, store._now(), row["id"]))
     _sync_research(conn)
     _settle_tickets(conn)
+    try:
+        recommend.settle_ai_plans(conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI 方案结算失败: %s", type(exc).__name__)
+    try:
+        learning.refresh_profiles_and_model(conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI 画像与模型刷新失败: %s", type(exc).__name__)
     return len(rows)
+
+
+def run_train(*, db_path: str = None) -> dict:
+    """手动触发球队/球员画像刷新与 ML Walk-Forward 训练晋级评估。"""
+    with store.session(db_path) as conn:
+        return learning.refresh_profiles_and_model(conn)
 
 
 def import_ledger(path: str, *, db_path: str = None) -> dict:

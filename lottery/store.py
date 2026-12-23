@@ -15,7 +15,7 @@ import os
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from config import DATA_DIR
 from lottery import injuries as injury_rules
@@ -29,13 +29,17 @@ SCHEMA = (
         matchnum TEXT, home TEXT NOT NULL, away TEXT NOT NULL, source TEXT NOT NULL,
         jc_line REAL, jc_sp_home REAL, jc_sp_away REAL, jc_total REAL, jc_sp_over REAL, jc_sp_under REAL,
         single_spread INTEGER, single_total INTEGER, buy_end TEXT,
-        ref_provider TEXT, ref_line REAL, ref_total REAL, ref_state TEXT)""",
+        ref_provider TEXT, ref_line REAL, ref_total REAL, ref_state TEXT,
+        jc_sp_ml_home REAL, jc_sp_ml_away REAL, single_ml INTEGER,
+        ref_ml_home_prob REAL, ref_open_line REAL, ref_open_total REAL)""",
     "CREATE INDEX IF NOT EXISTS idx_snapshots_game ON snapshots(sale_date, home, away, captured_at)",
     """CREATE TABLE IF NOT EXISTS games (
         sale_date TEXT NOT NULL, home TEXT NOT NULL, away TEXT NOT NULL,
         matchnum TEXT, home_cn TEXT, away_cn TEXT, tip_at TEXT, buy_end TEXT, state TEXT,
         home_score INTEGER, away_score INTEGER,
         close_ref_line REAL, close_ref_total REAL, close_captured_at TEXT, updated_at TEXT,
+        home_quarters TEXT, away_quarters TEXT, box_stats TEXT, leaders_json TEXT,
+        close_ref_ml_home_prob REAL,
         PRIMARY KEY (sale_date, home, away))""",
     """CREATE TABLE IF NOT EXISTS picks (
         id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, sale_date TEXT NOT NULL,
@@ -60,11 +64,45 @@ SCHEMA = (
         id INTEGER PRIMARY KEY AUTOINCREMENT, captured_at TEXT NOT NULL, team TEXT NOT NULL,
         digest TEXT NOT NULL, items TEXT NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS idx_injury_reports_team ON injury_reports(team, id)",
+    """CREATE TABLE IF NOT EXISTS team_profiles (
+        team TEXT PRIMARY KEY, updated_at TEXT, games_count INTEGER NOT NULL DEFAULT 0,
+        pace REAL, margin_std REAL, total_std REAL, three_rate REAL,
+        ats_residual_mean REAL, q4_collapse_rate REAL, close_shave_rate REAL,
+        b2b_loss_rate REAL, tanking_score REAL, detail TEXT)""",
+    """CREATE TABLE IF NOT EXISTS player_profiles (
+        team TEXT NOT NULL, player TEXT NOT NULL, updated_at TEXT,
+        appearances INTEGER NOT NULL DEFAULT 0, avg_rat REAL, impact_points REAL, tier TEXT,
+        PRIMARY KEY (team, player))""",
+    """CREATE TABLE IF NOT EXISTS ml_models (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, trained_at TEXT NOT NULL, model_kind TEXT NOT NULL,
+        sample_size INTEGER NOT NULL, brier_model REAL, brier_baseline REAL,
+        logloss_model REAL, logloss_baseline REAL, promoted INTEGER NOT NULL DEFAULT 0,
+        weights_json TEXT NOT NULL, metrics_json TEXT)""",
+    """CREATE TABLE IF NOT EXISTS ai_plans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, sale_date TEXT NOT NULL,
+        slot TEXT NOT NULL, tier TEXT NOT NULL, kind TEXT NOT NULL, play_mode TEXT NOT NULL,
+        leg_key TEXT NOT NULL, odds REAL NOT NULL, p_win REAL NOT NULL, breakeven REAL NOT NULL,
+        ev REAL NOT NULL, score REAL NOT NULL, legs_json TEXT NOT NULL,
+        reasons_json TEXT, warnings_json TEXT, model_version TEXT,
+        result TEXT, pnl REAL, settled_at TEXT,
+        UNIQUE (sale_date, slot, leg_key))""",
+    "CREATE INDEX IF NOT EXISTS idx_ai_plans_day ON ai_plans(sale_date, slot)",
 )
 # 已上线数据库的增量列：(表, 列, 类型)
 MIGRATIONS = (
     ("picks", "injury_tags", "TEXT"),
     ("picks", "injury_detail", "TEXT"),
+    ("snapshots", "jc_sp_ml_home", "REAL"),
+    ("snapshots", "jc_sp_ml_away", "REAL"),
+    ("snapshots", "single_ml", "INTEGER"),
+    ("snapshots", "ref_ml_home_prob", "REAL"),
+    ("snapshots", "ref_open_line", "REAL"),
+    ("snapshots", "ref_open_total", "REAL"),
+    ("games", "home_quarters", "TEXT"),
+    ("games", "away_quarters", "TEXT"),
+    ("games", "box_stats", "TEXT"),
+    ("games", "leaders_json", "TEXT"),
+    ("games", "close_ref_ml_home_prob", "REAL"),
 )
 ALL_TEAMS = sorted(set(ABBR2KEY.values()))
 
@@ -99,23 +137,41 @@ def add_snapshot(conn, sale_date: str, game: dict, source: str, captured_at: str
     conn.execute(
         """INSERT INTO snapshots (captured_at, sale_date, matchnum, home, away, source, jc_line, jc_sp_home,
            jc_sp_away, jc_total, jc_sp_over, jc_sp_under, single_spread, single_total, buy_end,
-           ref_provider, ref_line, ref_total, ref_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ref_provider, ref_line, ref_total, ref_state,
+           jc_sp_ml_home, jc_sp_ml_away, single_ml, ref_ml_home_prob, ref_open_line, ref_open_total)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (captured_at or _now(), sale_date, game.get("matchnum"), game["home"], game["away"], source,
          game.get("jc_line"), game.get("jc_sp_home"), game.get("jc_sp_away"), game.get("jc_total"),
          game.get("jc_sp_over"), game.get("jc_sp_under"),
          None if game.get("single_spread") is None else int(bool(game.get("single_spread"))),
          None if game.get("single_total") is None else int(bool(game.get("single_total"))),
          game.get("buy_end"), game.get("ref_provider"), game.get("ref_line"), game.get("ref_total"),
-         game.get("state")))
+         game.get("state"),
+         game.get("jc_sp_ml_home"), game.get("jc_sp_ml_away"),
+         None if game.get("single_ml") is None else int(bool(game.get("single_ml"))),
+         game.get("ref_ml_home_prob"), game.get("ref_open_line"), game.get("ref_open_total")))
 
 
 def upsert_game(conn, sale_date: str, game: dict):
     """新增或补全比赛信息；只覆盖本次提供的非空字段。"""
     fields = ["matchnum", "home_cn", "away_cn", "tip_at", "buy_end", "state", "home_score", "away_score",
-              "close_ref_line", "close_ref_total", "close_captured_at"]
+              "close_ref_line", "close_ref_total", "close_captured_at",
+              "home_quarters", "away_quarters", "box_stats", "leaders_json", "close_ref_ml_home_prob"]
+    json_fields = {"home_quarters", "away_quarters", "box_stats", "leaders_json"}
+    normalized = dict(game)
+    if normalized.get("leaders") is not None and normalized.get("leaders_json") is None:
+        normalized["leaders_json"] = normalized["leaders"]
     conn.execute("INSERT OR IGNORE INTO games (sale_date, home, away, updated_at) VALUES (?,?,?,?)",
                  (sale_date, game["home"], game["away"], _now()))
-    values = {key: game[key] for key in fields if game.get(key) is not None}
+    values = {}
+    for key in fields:
+        raw = normalized.get(key)
+        if raw is None:
+            continue
+        if key in json_fields and not isinstance(raw, str):
+            values[key] = json.dumps(raw, ensure_ascii=False)
+        else:
+            values[key] = raw
     if values:
         assignments = ", ".join(f"{key}=?" for key in values)
         conn.execute(f"UPDATE games SET {assignments}, updated_at=? WHERE sale_date=? AND home=? AND away=?",
@@ -207,3 +263,135 @@ def finish_run(conn, run_id: int, status: str, detail: str = ""):
     conn.execute("UPDATE runs SET finished_at=?, status=?, detail=? WHERE id=?",
                  (_now(), status, (detail or "")[:500], run_id))
     conn.commit()
+
+
+def upsert_team_profile(conn, profile: dict):
+    conn.execute(
+        """INSERT INTO team_profiles (team, updated_at, games_count, pace, margin_std, total_std, three_rate,
+           ats_residual_mean, q4_collapse_rate, close_shave_rate, b2b_loss_rate, tanking_score, detail)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(team) DO UPDATE SET
+           updated_at=excluded.updated_at, games_count=excluded.games_count, pace=excluded.pace,
+           margin_std=excluded.margin_std, total_std=excluded.total_std, three_rate=excluded.three_rate,
+           ats_residual_mean=excluded.ats_residual_mean, q4_collapse_rate=excluded.q4_collapse_rate,
+           close_shave_rate=excluded.close_shave_rate, b2b_loss_rate=excluded.b2b_loss_rate,
+           tanking_score=excluded.tanking_score, detail=excluded.detail""",
+        (profile["team"], profile.get("updated_at") or _now(), int(profile.get("games_count") or 0),
+         profile.get("pace"), profile.get("margin_std"), profile.get("total_std"), profile.get("three_rate"),
+         profile.get("ats_residual_mean"), profile.get("q4_collapse_rate"), profile.get("close_shave_rate"),
+         profile.get("b2b_loss_rate"), profile.get("tanking_score"),
+         json.dumps(profile["detail"], ensure_ascii=False) if isinstance(profile.get("detail"), (dict, list))
+         else profile.get("detail")))
+
+
+def get_team_profiles(conn) -> Dict[str, dict]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_profiles'").fetchone():
+        return {}
+    out = {}
+    for row in conn.execute("SELECT * FROM team_profiles"):
+        item = dict(row)
+        if item.get("detail"):
+            try:
+                item["detail"] = json.loads(item["detail"])
+            except ValueError:
+                pass
+        out[item["team"]] = item
+    return out
+
+
+def upsert_player_profile(conn, profile: dict):
+    conn.execute(
+        """INSERT INTO player_profiles (team, player, updated_at, appearances, avg_rat, impact_points, tier)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(team, player) DO UPDATE SET
+           updated_at=excluded.updated_at, appearances=excluded.appearances, avg_rat=excluded.avg_rat,
+           impact_points=excluded.impact_points, tier=excluded.tier""",
+        (profile["team"], profile["player"], profile.get("updated_at") or _now(),
+         int(profile.get("appearances") or 0), profile.get("avg_rat"),
+         profile.get("impact_points"), profile.get("tier")))
+
+
+def get_player_profiles(conn) -> Dict[Tuple[str, str], dict]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_profiles'").fetchone():
+        return {}
+    return {(row["team"], row["player"]): dict(row) for row in conn.execute("SELECT * FROM player_profiles")}
+
+
+def add_ml_model(conn, model: dict) -> int:
+    cursor = conn.execute(
+        """INSERT INTO ml_models (trained_at, model_kind, sample_size, brier_model, brier_baseline,
+           logloss_model, logloss_baseline, promoted, weights_json, metrics_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (model.get("trained_at") or _now(), model["model_kind"], int(model.get("sample_size") or 0),
+         model.get("brier_model"), model.get("brier_baseline"),
+         model.get("logloss_model"), model.get("logloss_baseline"),
+         int(bool(model.get("promoted"))),
+         json.dumps(model.get("weights") or {}, ensure_ascii=False) if not isinstance(model.get("weights_json"), str)
+         else model["weights_json"],
+         json.dumps(model.get("metrics") or {}, ensure_ascii=False) if not isinstance(model.get("metrics_json"), str)
+         else model["metrics_json"]))
+    return cursor.lastrowid
+
+
+def get_latest_ml_model(conn, *, promoted_only: bool = False) -> Optional[dict]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ml_models'").fetchone():
+        return None
+    clause = "WHERE promoted=1" if promoted_only else ""
+    row = conn.execute(f"SELECT * FROM ml_models {clause} ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    for key in ("weights_json", "metrics_json"):
+        try:
+            item[key[:-5]] = json.loads(item[key]) if item.get(key) else {}
+        except ValueError:
+            item[key[:-5]] = {}
+    return item
+
+
+def ai_plan_leg_key(legs: List[dict]) -> str:
+    parts = [
+        "|".join((str(leg.get("matchnum") or ""), str(leg.get("home") or ""), str(leg.get("away") or ""),
+                  str(leg.get("market") or ""), str(leg.get("side") or "")))
+        for leg in legs or []
+    ]
+    return ",".join(sorted(parts))
+
+
+def save_ai_plan(conn, sale_date: str, slot: str, plan: dict) -> bool:
+    legs = plan.get("legs") or []
+    leg_key = plan.get("leg_key") or ai_plan_leg_key(legs)
+    cursor = conn.execute(
+        """INSERT OR IGNORE INTO ai_plans (created_at, sale_date, slot, tier, kind, play_mode, leg_key,
+           odds, p_win, breakeven, ev, score, legs_json, reasons_json, warnings_json, model_version)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (plan.get("created_at") or _now(), sale_date, slot, plan.get("tier") or "首选",
+         plan.get("type") or plan.get("kind") or "单关",
+         plan.get("play_mode") or "", leg_key,
+         float(plan["odds"]), float(plan["p_win"]), float(plan["breakeven"]),
+         float(plan["ev"]), float(plan.get("score") if plan.get("score") is not None else plan["p_win"]),
+         json.dumps(legs, ensure_ascii=False),
+         json.dumps(plan.get("reasons") or [], ensure_ascii=False),
+         json.dumps(plan.get("warnings") or [], ensure_ascii=False),
+         plan.get("model_version")))
+    return cursor.rowcount == 1
+
+
+def get_ai_plans(conn, sale_date: str = None) -> List[dict]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_plans'").fetchone():
+        return []
+    if sale_date:
+        rows = conn.execute("SELECT * FROM ai_plans WHERE sale_date=? ORDER BY id", (sale_date,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM ai_plans ORDER BY sale_date, id").fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["type"] = item.get("kind")
+        for key, target in (("legs_json", "legs"), ("reasons_json", "reasons"), ("warnings_json", "warnings")):
+            try:
+                item[target] = json.loads(item[key]) if item.get(key) else []
+            except ValueError:
+                item[target] = []
+        out.append(item)
+    return out

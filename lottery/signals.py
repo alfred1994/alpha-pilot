@@ -174,6 +174,8 @@ def required_edge(odds: float, market: str, min_ev: float = None) -> Optional[fl
 
 
 def describe(market: str, side: str, line: float, home_cn: str, away_cn: str) -> str:
+    if market == "胜负":
+        return f"{home_cn} 主胜" if side == "主" else f"{away_cn} 客胜"
     if market == "让分":
         if side == "主":
             return f"{home_cn} {line:+.1f}"
@@ -183,6 +185,12 @@ def describe(market: str, side: str, line: float, home_cn: str, away_cn: str) ->
 
 def shop_play(market: Optional[str], side: Optional[str]) -> str:
     """体彩实体店终端机口径的玩法与选项（让分永远挂在主队上）。"""
+    if market == "胜负":
+        if side == "主":
+            return "胜负：主胜"
+        if side == "客":
+            return "胜负：主负（客胜）"
+        return "胜负"
     if market == "让分":
         if side == "主":
             return "让分胜负：让分主胜"
@@ -202,6 +210,8 @@ def ticket_play_mode(legs: List[dict]) -> str:
     """竞彩篮球打票方式：单关 / 同玩法过关 / 混合过关。"""
     markets = {leg.get("market") for leg in legs or [] if leg.get("market")}
     if len(legs or []) <= 1:
+        if "胜负" in markets:
+            return "胜负单关"
         if "让分" in markets:
             return "让分胜负单关"
         if "大小分" in markets:
@@ -209,6 +219,8 @@ def ticket_play_mode(legs: List[dict]) -> str:
         return "单关"
     if len(markets) > 1:
         return "混合过关"
+    if "胜负" in markets:
+        return "胜负过关"
     if "让分" in markets:
         return "让分胜负过关"
     if "大小分" in markets:
@@ -218,6 +230,8 @@ def ticket_play_mode(legs: List[dict]) -> str:
 
 def clv_points(market: str, side: str, line: float, close_ref: Optional[float]) -> Optional[float]:
     """收盘价差：我们拿到的竞彩线相对国际收盘线好多少分（正=更好）。"""
+    if market == "胜负":
+        return None
     close_ref = _num(close_ref)
     if close_ref is None:
         return None
@@ -227,9 +241,11 @@ def clv_points(market: str, side: str, line: float, close_ref: Optional[float]) 
 
 
 def grade(market: str, side: str, line: float, home_score: int, away_score: int, odds: float):
-    """返回 (结果, 盈亏单位)。让分/大小分均含加时。"""
+    """返回 (结果, 盈亏单位)。胜负/让分/大小分均含加时。"""
     margin = home_score - away_score
-    if market == "让分":
+    if market == "胜负":
+        value = margin if side == "主" else -margin
+    elif market == "让分":
         value = margin + line if side == "主" else -(margin + line)
     else:
         total = home_score + away_score

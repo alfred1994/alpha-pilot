@@ -1,6 +1,6 @@
 """数据源：竞彩篮球盘口（500.com 官方 SP 镜像）与 ESPN 赛程/盘口/比分。
 
-- 竞彩：``trade.500.com/jclq/?date=<销售日>&playid=275|277``（275 让分胜负，277 大小分）。
+- 竞彩：``trade.500.com/jclq/?date=<销售日>&playid=275|277|274``（275 让分胜负，277 大小分，274 胜负独赢）。
   每行 ``data-subactive`` 标明单关/过关是否开售，例如 ``rfsfdg:0,rfsfgg:1`` 表示让分只开过关。
 - ESPN：``scoreboard?dates=<美国日期>``，内嵌一家国际博彩公司的让分与总分（通常为
   DraftKings），只是抓取时点的快照；开赛前多次抓取的最后一条作为“收盘线”近似。
@@ -31,7 +31,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0
 TIMEOUT = 25
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 3
-PLAY_SPREAD, PLAY_TOTAL = 275, 277
+PLAY_SPREAD, PLAY_TOTAL, PLAY_MONEYLINE = 275, 277, 274
 
 
 def _float(value) -> Optional[float]:
@@ -116,13 +116,18 @@ def fetch_jc(day: str, playid: int, session=None) -> List[dict]:
     return parse_jc_page(response.text)
 
 
-def merge_jc(spread_rows: List[dict], total_rows: List[dict]) -> List[dict]:
-    """合并让分页与大小分页为每场一行。"""
+def merge_jc(spread_rows: List[dict], total_rows: List[dict],
+             moneyline_rows: Optional[List[dict]] = None) -> List[dict]:
+    """合并让分页、大小分页与可选胜负（独赢）页为每场一行。"""
     totals = {row["matchnum"]: row for row in total_rows}
+    moneylines = {row["matchnum"]: row for row in (moneyline_rows or [])}
     games = []
     for row in spread_rows:
         total = totals.get(row["matchnum"], {})
+        ml = moneylines.get(row["matchnum"], {})
         active = row["subactive"]
+        ml_active = ml.get("subactive") or {}
+        single_ml = ml_active.get("sfdg") if "sfdg" in ml_active else active.get("sfdg")
         games.append({
             "matchnum": row["matchnum"], "home": row["home"], "away": row["away"],
             "home_cn": row["home_cn"], "away_cn": row["away_cn"],
@@ -132,9 +137,138 @@ def merge_jc(spread_rows: List[dict], total_rows: List[dict]) -> List[dict]:
             "jc_total": total.get("yszf"),
             "jc_sp_over": (total.get("odds") or {}).get(("dxf", "1")),
             "jc_sp_under": (total.get("odds") or {}).get(("dxf", "2")),
+            "jc_sp_ml_home": (ml.get("odds") or {}).get(("sf", "1")),
+            "jc_sp_ml_away": (ml.get("odds") or {}).get(("sf", "2")),
             "single_spread": active.get("rfsfdg"), "single_total": active.get("dxfdg"),
+            "single_ml": single_ml,
         })
     return games
+
+
+def american_to_prob(value) -> Optional[float]:
+    """把美式赔率（如 '-121', '+102', 'EVEN', 'PK'）转换为未去水隐含概率。"""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if not text:
+        return None
+    if text in ("EVEN", "EV", "PK"):
+        return 0.5
+    odds = _float(text)
+    if odds is None or odds == 0:
+        return None
+    if odds < 0:
+        return (-odds) / (-odds + 100.0)
+    return 100.0 / (odds + 100.0)
+
+
+def _parse_open_line(value) -> Optional[float]:
+    """提取盘口开盘线数字，剥离可能存在的 o/u 前缀。"""
+    if value is None:
+        return None
+    text = re.sub(r"^[ouOU]\s*", "", str(value).strip())
+    return _float(text)
+
+
+def _parse_linescores(competitor: dict) -> Optional[List[int]]:
+    scores = []
+    for entry in competitor.get("linescores") or []:
+        val = _float(entry.get("value") if isinstance(entry, dict) else entry)
+        if val is not None:
+            scores.append(int(round(val)))
+    return scores or None
+
+
+def _parse_competitor_stats(competitor: dict) -> Optional[dict]:
+    """提取 ESPN 单队技术统计并派生近似回合数与三分出手占比。"""
+    raw = {}
+    for entry in competitor.get("statistics") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        abbr = str(entry.get("abbreviation") or "").strip().upper()
+        display = str(entry.get("displayValue") or "").strip()
+        num = _float(display)
+        if "-" in display and num is None:
+            parts = display.split("-", 1)
+            made, att = _float(parts[0]), _float(parts[1])
+            if made is not None and att is not None:
+                if "three" in name.lower() or abbr == "3PT":
+                    raw["3PM"], raw["3PA"] = made, att
+                elif "fieldgoal" in name.lower() or abbr == "FG":
+                    raw["FGM"], raw["FGA"] = made, att
+                elif "freethrow" in name.lower() or abbr == "FT":
+                    raw["FTM"], raw["FTA"] = made, att
+                continue
+        if num is None:
+            continue
+        key_map = {
+            "fieldgoalsattempted": "FGA", "fga": "FGA",
+            "fieldgoalsmade": "FGM", "fgm": "FGM",
+            "freethrowsattempted": "FTA", "fta": "FTA",
+            "freethrowsmade": "FTM", "ftm": "FTM",
+            "threepointfieldgoalsattempted": "3PA", "3pa": "3PA",
+            "threepointfieldgoalsmade": "3PM", "3pm": "3PM",
+            "rebounds": "REB", "reb": "REB",
+            "assists": "AST", "ast": "AST",
+            "points": "PTS", "pts": "PTS",
+        }
+        mapped = key_map.get(name.lower()) or key_map.get(abbr.lower())
+        if mapped:
+            raw[mapped] = num
+    if not raw:
+        return None
+    if "PTS" not in raw:
+        score = _float(competitor.get("score"))
+        if score is not None:
+            raw["PTS"] = score
+    if "FGA" in raw:
+        fga = raw["FGA"]
+        fta = raw.get("FTA", 0.0)
+        raw["poss"] = round(fga + 0.44 * fta, 2)
+        if "3PA" in raw:
+            raw["three_rate"] = round(raw["3PA"] / max(fga, 1.0), 4)
+    return raw
+
+
+def _parse_competitor_leaders(competitor: dict) -> Optional[dict]:
+    """提取 ESPN 单队领军球员数据（points/rebounds/assists/rating）。"""
+    wanted = {"points", "rebounds", "assists", "rating"}
+    out = {}
+    for group in competitor.get("leaders") or []:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "").strip().lower()
+        if name not in wanted:
+            continue
+        entries = []
+        for leader in group.get("leaders") or []:
+            if not isinstance(leader, dict):
+                continue
+            athlete = leader.get("athlete") or {}
+            player = (athlete.get("displayName") or athlete.get("fullName") or athlete.get("shortName") or "").strip()
+            value = _float(leader.get("value"))
+            if player:
+                entries.append({"player": player, "value": value})
+        if entries:
+            out[name] = entries
+    return out or None
+
+
+def _extract_ref_ml_home_prob(odds: dict) -> Optional[float]:
+    """从 ESPN odds 提取国际独赢去水主胜概率。"""
+    ml = odds.get("moneyline") or {}
+    home_raw = ((ml.get("home") or {}).get("close") or {}).get("odds")
+    away_raw = ((ml.get("away") or {}).get("close") or {}).get("odds")
+    if home_raw is None:
+        home_raw = (odds.get("homeTeamOdds") or {}).get("moneyLine")
+    if away_raw is None:
+        away_raw = (odds.get("awayTeamOdds") or {}).get("moneyLine")
+    p_home = american_to_prob(home_raw)
+    p_away = american_to_prob(away_raw)
+    if p_home is None or p_away is None or p_home + p_away <= 0:
+        return None
+    return round(p_home / (p_home + p_away), 4)
 
 
 def parse_espn(payload: dict) -> List[dict]:
@@ -151,12 +285,21 @@ def parse_espn(payload: dict) -> List[dict]:
         if not home_key or not away_key:
             continue
         status = (competition.get("status") or event.get("status") or {}).get("type") or {}
+        home_stats = _parse_competitor_stats(home)
+        away_stats = _parse_competitor_stats(away)
+        box_stats = {"home": home_stats, "away": away_stats} if (home_stats or away_stats) else None
+        home_leaders = _parse_competitor_leaders(home)
+        away_leaders = _parse_competitor_leaders(away)
+        leaders = {"home": home_leaders, "away": away_leaders} if (home_leaders or away_leaders) else None
         item = {
             "home": home_key, "away": away_key, "state": status.get("state") or "",
             "completed": bool(status.get("completed")),
             "tip_utc": competition.get("date") or event.get("date"),
             "home_score": None, "away_score": None,
             "ref_provider": None, "ref_line": None, "ref_total": None, "ref_details": "",
+            "ref_ml_home_prob": None, "ref_open_line": None, "ref_open_total": None,
+            "home_quarters": _parse_linescores(home), "away_quarters": _parse_linescores(away),
+            "box_stats": box_stats, "leaders": leaders,
         }
         if item["completed"]:
             try:
@@ -174,8 +317,17 @@ def parse_espn(payload: dict) -> List[dict]:
                 line = -number if favorite == home_key else number if favorite == away_key else None
             elif details.upper().startswith(("PK", "EVEN")):
                 line = 0.0
-            item.update(ref_provider=((odds.get("provider") or {}).get("name") or "ESPN"),
-                        ref_line=line, ref_total=_float(odds.get("overUnder")), ref_details=details)
+            open_line_raw = (((odds.get("pointSpread") or {}).get("home") or {}).get("open") or {}).get("line")
+            open_total_raw = (((odds.get("total") or {}).get("over") or {}).get("open") or {}).get("line")
+            item.update(
+                ref_provider=((odds.get("provider") or {}).get("name") or "ESPN"),
+                ref_line=line,
+                ref_total=_float(odds.get("overUnder")),
+                ref_details=details,
+                ref_ml_home_prob=_extract_ref_ml_home_prob(odds),
+                ref_open_line=_parse_open_line(open_line_raw),
+                ref_open_total=_parse_open_line(open_total_raw),
+            )
         out.append(item)
     return out
 

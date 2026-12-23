@@ -90,3 +90,25 @@ details.lottery-detail td { white-space: nowrap; }
 .lottery-slip-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: #ffffff04; font-size: 12px; }
 .lottery-slip-remove { padding: 1px 7px; border: 1px solid var(--line); border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
 .lottery-slip-remove:hover { color: var(--up); border-color: var(--up); }
+.lottery-ai-plan { border-color: #c0dfa138; background: linear-gradient(180deg, #c0dfa10a 0%, transparent 100%); }
+.lottery-ai-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.lottery-ai-card { border-color: #c0dfa130; background: #ffffff04; }
+.lottery-ai-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 12px 0; padding: 10px 12px; border-radius: 8px; background: #00000024; border: 1px solid var(--line); }
+.lottery-ai-kpi > div span { display: block; font-size: 10px; color: var(--muted); }
+.lottery-ai-kpi > div strong { display: block; margin-top: 3px; font-size: 16px; color: var(--ink); font-weight: 600; }
+.lottery-ai-kpi > div.is-accent strong { color: var(--accent); }
+.lottery-ai-reasons, .lottery-ai-warnings { margin-top: 8px; padding: 8px 10px; border-radius: 6px; font-size: 11px; line-height: 1.7; }
+.lottery-ai-reasons { background: #c0dfa10d; border: 1px solid #c0dfa122; color: var(--accent); }
+.lottery-ai-warnings { background: #dfc58b0e; border: 1px solid #dfc58b2a; color: var(--amber); }
+.lottery-ai-reasons p, .lottery-ai-warnings p { margin: 2px 0; }
+.lottery-ai-empty { padding: 14px 16px; border: 1px dashed #dfc58b44; border-radius: 8px; background: #dfc58b0a; margin-top: 10px; }
+.lottery-ai-empty strong { color: var(--amber); font-size: 13px; }
+.lottery-ai-empty p { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+.lottery-ai-watch { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.lottery-ai-watch small { color: var(--ink); font-size: 11px; }
+.lottery-ai-watch p { margin: 4px 0 0; font-size: 11px; color: var(--muted); }
+.lottery-ai-veto { margin-top: 12px; padding: 10px 12px; border: 1px solid #f2908338; border-radius: 8px; background: #f290830d; }
+.lottery-ai-veto strong { color: var(--up); font-size: 11px; }
+.lottery-ai-veto p { margin: 5px 0 0; font-size: 11px; color: var(--muted); line-height: 1.6; }
+.lottery-game-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin-top: 2px; }
+.lottery-style-note { font-size: 10px; color: var(--muted); }

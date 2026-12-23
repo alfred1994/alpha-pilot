@@ -2,6 +2,8 @@
 
 来源：`idea2project/projects/nba-prediction-lab`（2026-10-26 立项）。本模块把其中仍有理论依据的部分迁入 AlphaPilot，作为看板的第二个板块。
 
+> AI 高胜率实盘推荐、`胜负（独赢）` 玩法、球队风格/卡盘画像与在线 Walk-Forward 概率校准升级规范见 [lottery-ai-self-learning.md](lottery-ai-self-learning.md)。原有 `picks` / `tickets` 研究对照账本保持完全隔离不变。
+
 ## 结论先行
 
 - **模型预测已被否决**：16,396 场滚动样本外回测，对盘命中率 49.73%；竞彩 1.70 赔率保本需 58.82%。本模块不再运行模型，历史模型注单以“模型对照组（已停用）”保留。

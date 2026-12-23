@@ -13,6 +13,11 @@ const MARKETS = ['让分', '大小分'];
 const BJ_PARTS = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
 function shopPlayLabel(market, side) {
+    if (market === '胜负') {
+        if (side === '主') return '胜负：主胜';
+        if (side === '客') return '胜负：主负（客胜）';
+        return '胜负';
+    }
     if (market === '让分') {
         if (side === '主') return '让分胜负：让分主胜';
         if (side === '客') return '让分胜负：让分主负（客胜）';
@@ -30,17 +35,20 @@ function ticketPlayMode(legs) {
     const list = legs || [];
     const markets = new Set(list.map(l => l.market).filter(Boolean));
     if (list.length <= 1) {
+        if (markets.has('胜负')) return '胜负单关';
         if (markets.has('让分')) return '让分胜负单关';
         if (markets.has('大小分')) return '大小分单关';
         return '单关';
     }
     if (markets.size > 1) return '混合过关';
+    if (markets.has('胜负')) return '胜负过关';
     if (markets.has('让分')) return '让分胜负过关';
     if (markets.has('大小分')) return '大小分过关';
     return '过关';
 }
 
 function formatRefLine(market, value) {
+    if (market === '胜负') return '独赢';
     if (!known(value)) return '—';
     return market === '让分' ? `主${line(value)}` : total(value);
 }
@@ -221,9 +229,29 @@ export class LotteryTabs {
         this.text('lottery-clv-note', o.clv_samples ? `${o.clv_samples} 注有收盘线 · ${pct(o.positive_clv_ratio, 0)} 为正` : '相对开赛前国际线，正数=买得更便宜');
         this.renderStops(data.stop_rules || {});
         this.renderThresholds(data.thresholds || {});
+        this.renderAiSummary(data.ai_plan_summary || {}, data.ml_learning || {});
         this.renderStrategyRows(data.strategies || []);
         this.renderInjuryGroups(data.injury_groups || []);
         this.renderCurve(data.curve || []);
+    }
+
+    renderAiSummary(s, ml) {
+        const list = document.getElementById('lottery-ai-summary');
+        if (!list) return;
+        list.replaceChildren();
+        const ci = s.hit_rate_ci95;
+        const facts = [
+            ['当前模型状态', ml.promoted ? 'AI 概率校准模型（已晋级）' : '风格校准 + 异常排雷规则模型（冷启动基线）'],
+            ['累计推荐方案', `${s.bets ?? 0} 张（已结算 ${s.settled ?? 0} · 待结算 ${s.pending ?? 0}）`],
+            ['命中战绩与胜率', s.settled ? `${s.wins ?? 0}-${s.losses ?? 0}-${s.pushes ?? 0} · 命中率 ${pct(s.hit_rate)}${ci ? `（95% 区间 ${pct(ci[0])}–${pct(ci[1])}）` : ''}` : '尚无已结算 AI 推荐方案'],
+            ['累计盈亏 / 收益率', s.settled ? `${signed(s.pnl_units)} 注 · ROI ${pct(s.roi)}` : '—'],
+            ['独立账本隔离说明', 'AI 高胜率方案单独记录于 ai_plans，不混入 pre-registered 的 sharp / all_games 学术对照账本。'],
+        ];
+        for (const [name, value] of facts) {
+            const item = el('div');
+            item.append(el('strong', '', name), el('p', '', value));
+            list.append(item);
+        }
     }
 
     renderInjuryGroups(groups) {
@@ -389,6 +417,7 @@ export class LotteryTabs {
         this.renderDaySummary(games, groups, data.day_summary || []);
         if (!data.available || !games.length) {
             this.lastGamesData = null;
+            this.renderAiPlan(null);
             this.showTickets(document.getElementById('lottery-games-parlay-box'), []);
             this.renderSlipBox([], []);
             this.text('lottery-games-status', day ? `销售日 ${day} · 没有场次` : '纸面账本尚未生成');
@@ -411,6 +440,7 @@ export class LotteryTabs {
         const range = first ? `北京时间 ${first.md} ${first.hm}${last && (last.day !== first.day || last.hm !== first.hm) ? ` – ${last.day !== first.day ? `${last.md} ` : ''}${last.hm}` : ''} 开赛` : '';
         this.text('lottery-games-status', `销售日 ${day} · ${games.length} 场${range ? ` · ${range}` : ''}`);
         this.renderDayNote(games);
+        this.renderAiPlan(data.recommended_plan || null);
         this.showTickets(document.getElementById('lottery-games-parlay-box'), data.tickets || data.parlay_recommendations);
         this.renderSlipBox(games, data.tickets || data.parlay_recommendations || []);
         list?.replaceChildren(...games.map((g, index) => this.gameCard(g, groups[index], day, data.thresholds || {})));
@@ -475,6 +505,176 @@ export class LotteryTabs {
         return ['销售中', 'pass'];
     }
 
+    renderAiPlan(rec) {
+        const box = document.getElementById('lottery-ai-plan-box');
+        if (!box) return;
+        if (!rec) {
+            box.style.display = 'none';
+            box.replaceChildren();
+            return;
+        }
+        box.style.display = 'block';
+        box.replaceChildren();
+
+        const head = el('div', 'section-heading compact lottery-ai-head');
+        const titleDiv = el('div');
+        titleDiv.append(el('span', 'eyebrow', '高胜率实盘 · 动态重算'));
+        titleDiv.append(el('h3', '', 'AI 高胜率实盘推荐方案'));
+        const badge = tag(rec.model_badge || '风格校准 + 异常排雷', rec.model_version?.startsWith('ml_') ? 'sharp' : 'pending');
+        head.append(titleDiv, badge);
+        box.append(head);
+
+        const plans = rec.status === 'all_closed' ? (rec.recorded_plans || []) : (rec.plans || []);
+        if (rec.status === 'empty_position') {
+            const banner = el('div', 'lottery-ai-empty');
+            banner.append(el('strong', '', '今日建议空仓观望'));
+            banner.append(el('p', '', rec.empty_reason || '当前无高把握正期望方案，不强凑负期望票。'));
+            if (rec.closest_watched?.length) {
+                const watch = el('div', 'lottery-ai-watch');
+                watch.append(el('small', '', '最接近门槛的观察场次：'));
+                for (const w of rec.closest_watched) {
+                    watch.append(el('p', '', `${w.matchnum || ''} ${w.matchup} ｜ ${w.selection} @${known(w.odds) ? w.odds.toFixed(2) : '—'} — ${w.note}`));
+                }
+                banner.append(watch);
+            }
+            box.append(banner);
+        } else if (rec.status === 'all_closed') {
+            box.append(el('p', 'lottery-ticket-note', rec.empty_reason || '当日场次均已停售。'));
+        }
+
+        if (plans.length) {
+            const list = el('div', 'parlay-list');
+            for (const item of plans) list.append(this.aiPlanCard(item, rec.status === 'all_closed'));
+            box.append(list);
+        }
+
+        if (rec.vetoed_games?.length) {
+            const vetoBox = el('div', 'lottery-ai-veto');
+            vetoBox.append(el('strong', '', `AI 异常盘 / 卡盘排雷提示（已剔除 ${rec.vetoed_games.length} 个风险方向）`));
+            for (const v of rec.vetoed_games) {
+                vetoBox.append(el('p', '', `⛔ ${v.matchnum || ''} ${v.matchup} · ${v.selection}：${(v.reasons || []).join('；')}`));
+            }
+            box.append(vetoBox);
+        }
+    }
+
+    aiPlanCard(item, isClosedRecord = false) {
+        const card = el('article', 'lottery-ticket lottery-ai-card');
+        const head = el('div', 'lottery-ticket-head');
+        const playMode = item.play_mode || ticketPlayMode(item.legs);
+        head.append(tag(`${item.tier || '首选'} · ${item.type}`, 'sharp'));
+        if (playMode && playMode !== item.type) head.append(tag(playMode, 'push'));
+        head.append(el('strong', '', item.label || '—'));
+        if (isClosedRecord) head.append(tag('已停售记录', 'done'));
+        else if (item.buy_end) {
+            const end = beijingParts(item.buy_end);
+            if (end) head.append(tag(`最晚打票 ${end.md} ${end.hm} 前`, 'pending'));
+        }
+        if (item.result) head.append(tag(item.result, RESULT_KIND[item.result] || ''));
+        card.append(head);
+
+        const kpi = el('div', 'lottery-ai-kpi');
+        const mk = (label, value, accent = false) => {
+            const block = el('div', accent ? 'is-accent' : '');
+            block.append(el('span', '', label), el('strong', '', value));
+            return block;
+        };
+        kpi.append(
+            mk('预计整票命中率', pct(item.p_win), true),
+            mk('保本胜率', pct(item.breakeven)),
+            mk('参考组合 SP', known(item.odds) ? item.odds.toFixed(2) : '—'),
+            mk('组合期望 EV', known(item.ev) ? `${item.ev > 0 ? '+' : ''}${pct(item.ev)}` : '—', known(item.ev) && item.ev > 0),
+        );
+        if (known(item.pnl)) kpi.append(mk('结算盈亏', `${signed(item.pnl)} 注`));
+        card.append(kpi);
+
+        for (const leg of item.legs || []) {
+            const legLine = el('p', 'lottery-ticket-leg');
+            if (leg.companion) legLine.append(tag('稳胆搭子', 'pass'), ' ');
+            const refLine = leg.market === '胜负' ? '独赢 ' : (known(leg.line) ? `参考盘：${formatRefLine(leg.market, leg.line)} ` : '');
+            const sp = known(leg.odds) ? `@${leg.odds.toFixed(2)}` : '';
+            legLine.append(`${leg.matchnum || ''} ${leg.matchup || ''} ｜ ${leg.shop_option || shopPlayLabel(leg.market, leg.side)}（${refLine}${sp}）`);
+            legLine.append(el('small', '', `胜率 ${pct(leg.p_win)}${known(leg.ev) ? ` · EV ${leg.ev > 0 ? '+' : ''}${pct(leg.ev)}` : ''}`));
+            card.append(legLine);
+        }
+
+        if (item.reasons?.length) {
+            const rBox = el('div', 'lottery-ai-reasons');
+            for (const r of item.reasons) rBox.append(el('p', '', `✓ ${r}`));
+            card.append(rBox);
+        }
+        if (item.warnings?.length) {
+            const wBox = el('div', 'lottery-ai-warnings');
+            for (const w of item.warnings) wBox.append(el('p', '', `⚠ ${w}`));
+            card.append(wBox);
+        }
+
+        if ((item.legs || []).length) {
+            const shopBar = el('div', 'lottery-ticket-shop');
+            let mult = 10;
+            const multLabel = el('label', '', '倍数 ');
+            const multInput = document.createElement('input');
+            multInput.type = 'number';
+            multInput.min = '1';
+            multInput.max = '9999';
+            multInput.value = String(mult);
+            multLabel.append(multInput);
+            const payoutText = el('span', '');
+            const copyBtn = el('button', 'lottery-copy-btn', '一键复制打票报单');
+            copyBtn.type = 'button';
+            const fillBtn = el('button', 'lottery-pick-btn', '一键填入自助组单器');
+            fillBtn.type = 'button';
+            fillBtn.disabled = isClosedRecord;
+            const details = el('details', 'lottery-slip-details');
+            details.append(el('summary', '', '预览体彩店报单文本'));
+            const pre = el('pre', 'lottery-slip-preview');
+            details.append(pre);
+
+            const refreshSlip = () => {
+                mult = clampMultiple(multInput.value);
+                const cost = mult * 2;
+                const est = known(item.odds) ? (cost * item.odds).toFixed(1) : '—';
+                payoutText.textContent = `${mult} 倍 = ${cost} 元 · 预计奖金约 ${est} 元`;
+                pre.textContent = formatShopSlip({
+                    type: item.type, playMode, legs: item.legs, buyEnd: item.buy_end,
+                    oddsVal: item.odds, multiple: mult, lineChanged: item.line_changed,
+                });
+            };
+            multInput.addEventListener('input', refreshSlip);
+            copyBtn.addEventListener('click', () => copyText(pre.textContent, copyBtn));
+            fillBtn.addEventListener('click', () => this.fillSlipFromAiPlan(item));
+            refreshSlip();
+            shopBar.append(multLabel, payoutText, copyBtn, fillBtn);
+            card.append(shopBar, details);
+        }
+        return card;
+    }
+
+    fillSlipFromAiPlan(plan) {
+        if (!plan?.legs?.length) return;
+        this.slipLegs = plan.legs.map(leg => ({
+            gameKey: leg.matchnum || `${leg.away_cn || leg.away}@${leg.home_cn || leg.home}`,
+            matchnum: leg.matchnum,
+            home_cn: leg.home_cn,
+            away_cn: leg.away_cn,
+            matchup: leg.matchup || `${leg.away_cn}(客) VS ${leg.home_cn}(主)`,
+            market: leg.market,
+            side: leg.side,
+            line: known(leg.line) ? leg.line : 0,
+            odds: leg.odds,
+            latest_line: known(leg.latest_line) ? leg.latest_line : null,
+            latest_odds: known(leg.latest_odds) ? leg.latest_odds : null,
+            selection: leg.selection,
+            shop_option: leg.shop_option || shopPlayLabel(leg.market, leg.side),
+            single_open: leg.single_open,
+            buy_end: leg.buy_end,
+            sale_closed: Boolean(leg.sale_closed),
+        }));
+        this.slipNotice = '';
+        this.rerenderSlipAndCards();
+        document.getElementById('lottery-slip-box')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
     gameCard(g, groups, day, thresholds) {
         const card = el('article', 'card lottery-game');
         const head = el('header', 'lottery-game-head');
@@ -484,6 +684,15 @@ export class LotteryTabs {
         const times = el('span', 'lottery-game-times', `开赛 ${tip ? `${tip.md} ${tip.hm}` : '—'} · 竞彩停售 ${end ? `${end.md} ${end.hm}` : '—'}`);
         const [statusText, statusKind] = this.gameStatus(g);
         head.append(title, times, tag(statusText, statusKind));
+        if (g.style_note || (g.risk_tags && g.risk_tags.length)) {
+            const meta = el('div', 'lottery-game-meta');
+            if (g.style_note) meta.append(el('span', 'lottery-style-note', g.style_note));
+            for (const rt of g.risk_tags || []) {
+                const kind = rt.includes('排雷') || rt.includes('高危') ? 'stop' : (rt.includes('顺国际') ? 'sharp' : 'pending');
+                meta.append(tag(rt, kind));
+            }
+            head.append(meta);
+        }
 
         const table = el('table', 'lottery-game-table');
         const caption = el('caption', '', `${g.away} @ ${g.home} 盘口与系统选择`);
@@ -539,6 +748,43 @@ export class LotteryTabs {
                 }
                 tbody.append(tr);
             });
+        }
+        // 胜负（独赢）行
+        const mlOdds = g.jc_ml_odds || [];
+        if (known(mlOdds[0]) && known(mlOdds[1])) {
+            const tr = el('tr');
+            const th = el('th', '', '胜负');
+            th.scope = 'row';
+            const jcLines = [`主胜 ${mlOdds[0].toFixed(2)} / 客胜 ${mlOdds[1].toFixed(2)}`];
+            const latestMl = g.jc_latest?.jc_ml_odds;
+            if (latestMl && known(latestMl[0]) && known(latestMl[1]) && (latestMl[0] !== mlOdds[0] || latestMl[1] !== mlOdds[1])) {
+                jcLines.push(`最新：主 ${latestMl[0].toFixed(2)} / 客 ${latestMl[1].toFixed(2)}`);
+            }
+            const refProb = known(g.ref_ml_home_prob) ? [`主 ${pct(g.ref_ml_home_prob)} / 客 ${pct(1 - g.ref_ml_home_prob)}`, '国际去水胜率'] : ['—'];
+            const singleTag = g.single_ml === true ? tag('单关', 'sharp') : (g.single_ml === false ? tag('仅串关', 'push') : null);
+            const actionTd = el('td');
+            if (singleTag) actionTd.append(singleTag, ' ');
+            for (const [side, label, sp] of [['主', `${g.home} 主胜`, mlOdds[0]], ['客', `${g.away} 客胜`, mlOdds[1]]]) {
+                const entry = {
+                    market: '胜负', side, line: 0, odds: sp,
+                    selection: label, shop_option: shopPlayLabel('胜负', side),
+                    single_open: g.single_ml,
+                };
+                const leg = this.buildSlipLeg(g, entry);
+                if (leg) {
+                    const selected = this.isSlipLegSelected(leg);
+                    const btn = el('button', `lottery-pick-btn${selected ? ' is-selected' : ''}`, g.sale_closed ? '已停售' : (selected ? `✓ ${side}胜` : `+ ${side}胜`));
+                    btn.type = 'button';
+                    btn.disabled = Boolean(g.sale_closed);
+                    btn.addEventListener('click', () => this.toggleSlipLeg(leg));
+                    actionTd.append(btn);
+                }
+            }
+            const mlRes = known(g.home_score) && known(g.away_score)
+                ? [g.home_score > g.away_score ? `${g.home} 胜` : `${g.away} 胜`]
+                : ['—'];
+            tr.append(th, this.stacked(jcLines), this.stacked(refProb), this.stacked(['稳胆 / 独赢']), actionTd, this.stacked(mlRes));
+            tbody.append(tr);
         }
         if (!tbody.children.length) {
             const tr = el('tr');
@@ -858,7 +1104,13 @@ export class LotteryTabs {
         let latestLine = null;
         let latestOdds = null;
         if (latest) {
-            if (entry.market === '让分' && known(latest.jc_line)) {
+            if (entry.market === '胜负' && known(latest.jc_ml_odds?.[0]) && known(latest.jc_ml_odds?.[1])) {
+                const sp = entry.side === '主' ? latest.jc_ml_odds[0] : latest.jc_ml_odds[1];
+                if (known(sp) && sp !== entry.odds) {
+                    latestLine = 0;
+                    latestOdds = sp;
+                }
+            } else if (entry.market === '让分' && known(latest.jc_line)) {
                 const sp = entry.side === '主' ? latest.jc_odds?.[0] : latest.jc_odds?.[1];
                 if (latest.jc_line !== entry.line || (known(sp) && sp !== entry.odds)) {
                     latestLine = latest.jc_line;
@@ -904,6 +1156,15 @@ export class LotteryTabs {
                 for (const entry of groups[idx]?.[m] || []) {
                     const built = this.buildSlipLeg(g, entry);
                     if (built) fresh.set(`${built.gameKey}|${built.market}|${built.side}`, built);
+                }
+            }
+            if (known(g.jc_ml_odds?.[0]) && known(g.jc_ml_odds?.[1])) {
+                for (const [side, label, sp] of [['主', `${g.home} 主胜`, g.jc_ml_odds[0]], ['客', `${g.away} 客胜`, g.jc_ml_odds[1]]]) {
+                    const built = this.buildSlipLeg(g, {
+                        market: '胜负', side, line: 0, odds: sp,
+                        selection: label, shop_option: shopPlayLabel('胜负', side), single_open: g.single_ml,
+                    });
+                    if (built) fresh.set(`${built.gameKey}|胜负|${side}`, built);
                 }
             }
         });
@@ -1110,8 +1371,30 @@ export class LotteryTabs {
                 item.append(strong, p);
                 list?.append(item);
             }
+            this.renderMlStatus(data.ml_learning || {});
         } catch {
             if (list) list.textContent = '读取失败，请稍后重试';
+        }
+    }
+
+    renderMlStatus(ml) {
+        const box = document.getElementById('lottery-ml-status');
+        if (!box) return;
+        box.replaceChildren();
+        const facts = [
+            ['当前生效模式', ml.promoted ? 'AI 概率校准模型（已通过样本外 Walk-Forward 晋级）' : '风格波动率校准 + 异常排雷规则模型（冷启动基线）'],
+            ['训练与验证样本', `已结算去重样本 ${ml.sample_size ?? 0} 场 · 样本外验证 ${ml.oos_samples ?? 0} 场`],
+            ['Brier 校准对比', known(ml.brier_model) && known(ml.brier_baseline) ? `模型 ${ml.brier_model.toFixed(4)} vs 基线 ${ml.brier_baseline.toFixed(4)}` : '样本积累中（≥60 场且样本外 ≥25 场自动评估）'],
+            ['画像覆盖范围', `球队风格/卡盘画像 ${ml.team_profiles_count ?? 0} 队 · 球星影响力画像 ${ml.player_profiles_count ?? 0} 人`],
+            ['最近训练评估', ml.last_trained_at ? `${beijingTime(ml.last_trained_at)}${ml.reason ? ` · ${ml.reason}` : ''}` : '尚未运行训练评估'],
+        ];
+        if (ml.high_tanking_teams?.length) {
+            facts.push(['高卡盘 / 末节放水警示榜', ml.high_tanking_teams.map(t => `${t.team}（风险 ${t.tanking_score?.toFixed(2) ?? '—'} · ${t.games_count ?? 0} 场）`).join('、')]);
+        }
+        for (const [name, value] of facts) {
+            const item = el('div');
+            item.append(el('strong', '', name), el('p', '', value));
+            box.append(item);
         }
     }
 }
