@@ -6,24 +6,16 @@ KT实时行情适配器单元测试（离线，不访问网络）
   - normalize_security 代码归一化与冲突拒绝
   - 新浪快照解析（五档盘口/时间校验/涨跌幅）
   - 腾讯分钟K线解析（OHLC合理性过滤）
-  - get_realtime_quotes 适配层映射（无效快照剔除/NaN处理/单位换算）
-  - pipeline._collect_position_prices 批量优先+逐个回退
-  - _default_realtime_func 双源回退顺序
 """
 import os
 import sys
 import urllib.request
 from datetime import datetime
-from types import SimpleNamespace
-
-import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import data.kt_realtime as kt
-from data.kt_realtime import KTRealtimeClient, get_realtime_quotes
+from data.kt_realtime import KTRealtimeClient
 from data.quote_validation import BEIJING_TZ
-from scheduler.pipeline import _collect_position_prices, _default_realtime_func
 
 
 def assert_true(condition, message):
@@ -158,114 +150,6 @@ def test_kline_parse():
     assert_true((frame["amount_yuan"].isna()).all(), "未验证的成交额字段保持NaN不伪造")
 
 
-def test_adapter_mapping():
-    print("[5] get_realtime_quotes 适配层")
-    columns = KTRealtimeClient.TICK_COLUMNS
-    valid = {c: None for c in columns}
-    valid.update({
-        "code": "600519", "symbol": "sh600519", "sec_type": "stock", "name": "贵州茅台",
-        "price": 1330.0, "change": float("nan"), "pct_change": 0.68, "open": 1321.0,
-        "high": 1335.0, "low": 1325.0, "pre_close": 1321.0,
-        "volume_raw": 4748700, "volume_hand": 47487.0, "amount_yuan": 6.3e8,
-        "time": "2026-09-04 15:00:03", "data_valid": True,
-    })
-    invalid = dict(valid, code="000001", symbol="sz000001", data_valid=False)
-    frame = pd.DataFrame([valid, invalid], columns=columns)
-    frame.attrs.update({"source": "sina_hq", "missing_symbols": [], "source_errors": []})
-
-    class _StubClient:
-        def get_realtime_tick(self, codes, **kwargs):
-            return frame
-
-    original = kt.get_kt_client
-    kt.get_kt_client = lambda: _StubClient()
-    try:
-        quotes = get_realtime_quotes(["600519", "000001"])
-    finally:
-        kt.get_kt_client = original
-    assert_true(len(quotes) == 1, f"data_valid=False的快照被剔除 (实际{len(quotes)})")
-    q = quotes[0]
-    assert_true(q.code == "600519" and q.price == 1330.0 and q.close_prev == 1321.0, "价格字段映射")
-    assert_true(q.volume == 47487, "volume为手数整数")
-    assert_true(abs(q.amount - 6.3e8 / 10000.0) < 1e-6, "成交额元→万元")
-    assert_true(q.change == 0.0 and q.pe == 0.0 and q.turnover == 0.0, "NaN与缺失字段填0")
-
-
-def test_collect_position_prices():
-    print("[6] pipeline._collect_position_prices")
-    calls = []
-
-    def fake_with_code(codes):
-        calls.append(list(codes))
-        if len(codes) > 1:
-            return [SimpleNamespace(code="600519", price=10.0)]
-        return [SimpleNamespace(code="000001", price=3.5)]
-
-    prices = _collect_position_prices(["600519", "000001"], fake_with_code, allow_historical=True)
-    assert_true(prices == {"600519": 10.0, "000001": 3.5}, f"批量+回退补齐: {prices}")
-    assert_true(calls[0] == ["600519", "000001"], "第一次是批量调用")
-    assert_true(calls[1] == ["000001"], "已覆盖的代码不再逐个查询")
-
-    calls.clear()
-
-    def fake_legacy(codes):
-        calls.append(list(codes))
-        return [SimpleNamespace(price=7.7, close_prev=7.0)]
-
-    prices = _collect_position_prices(["600519", "000001"], fake_legacy, allow_historical=True)
-    assert_true(prices == {"600519": 7.7, "000001": 7.7}, f"无.code的fake回退逐个路径: {prices}")
-    assert_true(len(calls) == 3, "批量1次+逐个2次")
-
-    def fake_explode(codes):
-        raise RuntimeError("network down")
-
-    prices = _collect_position_prices(["600519"], fake_explode, allow_historical=True)
-    assert_true(prices == {}, "批量异常不外泄")
-
-    assert_true(_collect_position_prices([], fake_legacy, allow_historical=True) == {}, "空持仓直接返回")
-
-    stale_quote = lambda codes: [SimpleNamespace(
-        code=codes[0], price=7.7, timestamp="2000-01-01 09:30:00",
-    )]
-    assert_true(
-        _collect_position_prices(["600519"], stale_quote, allow_historical=False) == {},
-        "自动执行收集器拒绝过期行情",
-    )
-
-
-def test_default_realtime_func_fallback():
-    print("[7] _default_realtime_func 双源回退")
-    import data.realtime as rt_module
-
-    original_kt = kt.get_realtime_quotes
-    original_tencent = rt_module.get_realtime
-    sentinel = [SimpleNamespace(price=1.0, close_prev=1.0)]
-    try:
-        provider = _default_realtime_func()
-
-        kt.get_realtime_quotes = lambda codes: (_ for _ in ()).throw(RuntimeError("kt down"))
-        rt_module.get_realtime = lambda codes: sentinel
-        assert_true(provider(["600519"]) is sentinel, "KT异常回退腾讯源")
-
-        kt.get_realtime_quotes = lambda codes: []
-        assert_true(provider(["600519"]) is sentinel, "KT空结果回退腾讯源")
-
-        kt_quotes = [SimpleNamespace(code="600519", price=9.9)]
-        kt.get_realtime_quotes = lambda codes: kt_quotes
-        tencent_called = []
-
-        def _tencent(codes):
-            tencent_called.append(codes)
-            return sentinel
-
-        rt_module.get_realtime = _tencent
-        assert_true(provider(["600519"]) is kt_quotes, "KT可用时直接返回")
-        assert_true(tencent_called == [], "腾讯源未被调用")
-    finally:
-        kt.get_realtime_quotes = original_kt
-        rt_module.get_realtime = original_tencent
-
-
 def main():
     print("=" * 60)
     print("KT实时行情适配器单元测试（离线）")
@@ -274,9 +158,6 @@ def main():
     test_sina_snapshot_parse()
     test_stale_sina_snapshot_rejected()
     test_kline_parse()
-    test_adapter_mapping()
-    test_collect_position_prices()
-    test_default_realtime_func_fallback()
     print("=" * 60)
     print("全部通过")
 

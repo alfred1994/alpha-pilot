@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import re
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict
 
 from agent import llm as llm_mod
 from agent import observation, screen
@@ -22,7 +22,7 @@ logger = logging.getLogger("agent.engine")
 
 
 class _AccountWarnings(logging.Handler):
-    """收集账户引擎在一次 buy/sell 调用内发出的 WARNING+ 日志（共享 PaperAccount 只写日志、不返回拒绝原因）。"""
+    """收集账户引擎在一次 buy/sell 调用内发出的 WARNING+ 日志（PaperAccount 只写日志、不返回拒绝原因）。"""
 
     def __init__(self):
         super().__init__(logging.WARNING)
@@ -34,7 +34,7 @@ class _AccountWarnings(logging.Handler):
 
 def _account_call(fn, *args, **kwargs):
     """调用 account.buy/sell，返回 (成交|None, 拒绝原因)；原因取该次调用最后一条账户层告警，无则回退到“见日志”。
-    不改动共享 PaperAccount 的行为；处理器无论成败都会摘除。单线程，不加锁。"""
+    处理器无论成败都会摘除。单线程，不加锁。"""
     handler, account_log = _AccountWarnings(), logging.getLogger("execution.account")
     account_log.addHandler(handler)
     try:
@@ -46,9 +46,9 @@ def _account_call(fn, *args, **kwargs):
 
 
 class AgentPaperAccount(PaperAccount):
-    """独立纸面账户；持仓数上限由 AGENT_MAX_POSITIONS 决定，不沿用规则账户的 MAX_POSITIONS。
+    """独立纸面账户；持仓数上限由 AGENT_MAX_POSITIONS 决定。
 
-    在本账户内支持对已持仓标的加仓（共享的 PaperAccount.buy 对已持仓直接拒绝，规则账户行为不变）：
+    在本账户内支持对已持仓标的加仓（PaperAccount.buy 对已持仓直接拒绝）：
     先让父类把这次买入当作新开仓撮合，持久化前（_persist_trade）再合并进原持仓，所以成交、现金、持久化仍是
     父类的同一事务。合并后按股数加权成本；加仓当日的新增股数记入 t1_lock，当日不可卖，原有股数不受影响。
     单票占比上限由护栏按加仓后占比强制。
@@ -104,7 +104,7 @@ def assert_paper_mode(env: Dict = None):
 
 def open_account(settings: AgentSettings) -> PaperAccount:
     os.makedirs(settings.state_dir, exist_ok=True)
-    # filepath 决定风控状态目录（auto_control/circuit_breaker/system_risk），必须与规则账户隔离
+    # filepath 所在目录同时存放暂停开关 auto_control.json
     account = AgentPaperAccount(filepath=os.path.join(settings.state_dir, "paper_account.json"), db_path=settings.db_path)
     account.max_positions = settings.max_positions
     if not account.trades and not account.positions and account.initial_capital != settings.initial_cash:
@@ -320,7 +320,7 @@ class AgentEngine:
         snap = {"total_assets": equity, "cash": account.cash, "exposure": mv / equity if equity else 0,
                 "position_count": len(account.positions),
                 "hs300_close": (self.market.index_quotes().get("hs300") or {}).get("price"),
-                "rule_total_assets": self.market.rule_total_assets(date), "created_at": _stamp(now)}
+                "created_at": _stamp(now)}
         store.upsert_snapshot(date, **snap)
         return {"date": date, **snap}
 

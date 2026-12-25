@@ -1,0 +1,11 @@
+[Unit]
+Description=AlphaPilot 盘后数据同步：日线、估值、财报、行业
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --data-sync
+Type=oneshot
+TimeoutStartSec=3200
+Nice=10
+IOWeight=50

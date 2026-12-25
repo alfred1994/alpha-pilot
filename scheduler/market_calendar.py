@@ -120,7 +120,7 @@ def _load_trading_calendar(year: int = None, timeout: int = None) -> set:
         return cached[0]
 
     try:
-        from data.history import query_baostock_trade_dates
+        from data.baostock_client import query_baostock_trade_dates
         if timeout is None:
             raw = query_baostock_trade_dates(f"{year}-01-01", f"{year}-12-31")
         else:

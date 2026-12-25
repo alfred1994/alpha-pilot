@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 盘后数据同步（18:30，20:30 重试；可重复执行）
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 18,20:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

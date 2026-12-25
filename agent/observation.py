@@ -1,7 +1,7 @@
 """观察构建：模型看到的一切事实都由系统计算，模型从不提供数据。
 
 build() 产出可 JSON 化的 data（写入决策日志、供 Phase 2 复盘回放）；render() 把它渲染成提示词。
-不向模型提供任何新闻原文：新闻只以本地 Laya 评分的利好/中性/利空计数出现，外部自由文本（标题、帖子）一概不进提示词。
+不向模型提供任何外部自由文本（新闻标题、帖子），只给系统算出的数字。
 """
 import hashlib
 import json
@@ -78,13 +78,10 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
     all_codes = list(quotes)
     hist = market.history(all_codes)
     industries = market.industries(all_codes)
-    sentiment = market.sentiment(all_codes)
-    per_stock_sent = sentiment.get("per_stock") or {}
     fundamentals = market.fundamentals()
 
     def feature_row(code: str) -> dict:
         q, h, f = quotes[code], hist.get(code, {}), fundamentals.get(code, {})
-        sent = per_stock_sent.get(code)
         avg_amt = h.get("avg_amount20")
         return {
             "code": code, "name": q.get("name"), "price": _r(q.get("price")), "chg_pct": _r(q.get("change_pct")),
@@ -94,7 +91,6 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
             "vol_ratio": _r(q.get("vol_ratio")), "turnover": _r(q.get("turnover")), "float_mv_yi": _r(q.get("float_mv_yi")),
             **{k: _r(f.get(k)) for k in ("pe", "pb", "roe", "np_yoy")},
             "st": int("ST" in str(q.get("name") or "").upper()), "limit": limit_state(q), "industry": industries.get(code, ""),
-            "news": f"利好{sent['positive']}/中性{sent['neutral']}/利空{sent['negative']}" if sent else "",
         }
 
     rows = {c: feature_row(c) for c in all_codes if c not in held and not is_delisting(quotes[c]["name"])
@@ -136,7 +132,6 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
         plan = plans.get(code) or {}
         h_hist = hist.get(code, {})
         f = fundamentals.get(code, {})
-        sent = per_stock_sent.get(code)
         holdings.append({
             "code": code, "name": pos.get("name"), "shares": pos["shares"], "sellable": sellable,
             "t1": "可卖" if sellable else "今日买入，T+1锁定", "cost": _r(pos["buy_price"]), "price": _r(price),
@@ -146,7 +141,6 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
             "ret5": _r(h_hist.get("ret5")), "ret20": _r(h_hist.get("ret20")), "vol20": _r(h_hist.get("vol20")),
             "pos60": _r(h_hist.get("pos60")), "ma20_bias": _r(h_hist.get("ma20_bias")), "atr_pct": _r(h_hist.get("atr_pct")),
             **{k: _r(f.get(k)) for k in ("pe", "pb", "roe", "np_yoy")},
-            "news": f"利好{sent['positive']}/中性{sent['neutral']}/利空{sent['negative']}" if sent else "",
             "plan": {k: plan.get(k) for k in ("stop_loss", "take_profit", "thesis", "invalidation", "horizon_days", "confidence")} if plan else None,
         })
 
@@ -182,7 +176,7 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
         "market": {"indices": {k: {"price": _r(v["price"]), "chg_pct": _r(v["change_pct"])} for k, v in indices.items()},
                    "hs300_trend": hs300_trend,
                    "breadth": _breadth([quotes[c] for c in universe if c in quotes]),
-                   "news_market": sentiment.get("market") or {}, "news_date": sentiment.get("date"), "industry_moves": _industry_moves(rows)},
+                   "industry_moves": _industry_moves(rows)},
         "candidates": [], "screen": {},   # 由 engine 执行模型的筛选条件后填入
         "recent": recent, "exit_events": exit_events, "feedback": feedback, "playbook": playbook, "reflection": reflection,
         "limits": {"max_weight": settings.max_weight, "max_exposure": settings.max_exposure, "max_industry": settings.max_industry,
@@ -201,7 +195,7 @@ def _row(r: dict) -> str:
             f"波动{v('vol20', '%')} 60分位{v('pos60')} MA20偏{v('ma20_bias', '%')} ATR{v('atr_pct', '%')} "
             f"额{v('amount_yi')}亿/20日均{v('avg_amount20_yi')}亿 量比{v('vol_ratio')} 换手{v('turnover', '%')} 流通市值{v('float_mv_yi')}亿 "
             f"PE{v('pe')} PB{v('pb')} ROE{v('roe', '%')} 净利同比{v('np_yoy', '%')} {r.get('limit') or ''} "
-            f"行业:{r.get('industry') or '未知'} 新闻{r.get('news') or '无'}")
+            f"行业:{r.get('industry') or '未知'}")
 
 
 def render(data: dict) -> str:
@@ -232,8 +226,6 @@ def render(data: dict) -> str:
             ("PE", "pe", ""), ("PB", "pb", ""), ("ROE", "roe", "%"), ("净利同比", "np_yoy", "%")) if h.get(k) is not None]
         if fund:
             meta_parts.append(" ".join(fund))
-        if h.get("news"):
-            meta_parts.append(f"新闻{h['news']}")
         extra_line = ("\n    " + " | ".join(meta_parts)) if meta_parts else ""
         lines.append(f"{h['code']} {h['name']} {h['shares']}股(可卖{h['sellable']}，{h['t1']}) 成本{h['cost']} 现价{h['price']} "
                      f"浮盈{h['unrealized_pct']:+.2f}% 占比{h['weight_pct']}% 持有{h['hold_days']}日 今日{h['chg_pct']}% 高{h['high']}/低{h['low']} "
@@ -243,9 +235,7 @@ def render(data: dict) -> str:
     trend_parts = [f"{lbl}{tr[k]:+.2f}%" for lbl, k in (("5日", "ret5"), ("20日", "ret20"), ("MA20偏离", "ma20_bias")) if tr.get(k) is not None]
     trend_line = (f"\n沪深300中期趋势(截至{tr.get('last_date') or '昨收'}): " + " ".join(trend_parts)) if trend_parts else ""
     b = m["breadth"]
-    nm = m["news_market"]
-    lines.append(f"【大盘】{idx or '指数缺失'}{trend_line}\n广度(样本{b['sample']}只): 上涨{b['up']} 下跌{b['down']} 平{b['flat']} 涨停{b['limit_up']} 跌停{b['limit_down']}（{b['note']}）"
-                 + (f"\n财经头条情绪({m['news_date']}): 利好{nm.get('positive', 0)} 中性{nm.get('neutral', 0)} 利空{nm.get('negative', 0)}" if nm else ""))
+    lines.append(f"【大盘】{idx or '指数缺失'}{trend_line}\n广度(样本{b['sample']}只): 上涨{b['up']} 下跌{b['down']} 平{b['flat']} 涨停{b['limit_up']} 跌停{b['limit_down']}（{b['note']}）")
     if m["industry_moves"]:
         def moves(items):
             return "，".join(f"{i['industry']}{i['chg_pct']:+.2f}%({i['count']}只)" for i in items)

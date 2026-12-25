@@ -1,10 +1,9 @@
-"""AI 交易员的数据来源：全部复用系统已有行情/历史/风格池/行业/情绪模块，只读，失败降级为空。
+"""AI 交易员的数据来源：行情、复权日线、估值财报、行业分类；只读，失败降级为空。
 
 对外只有 MarketData 一个类；engine/observation 只依赖它的方法，测试用同接口的假对象替换。
 """
 import logging
 import math
-import os
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -36,10 +35,10 @@ def _f(value) -> Optional[float]:
 
 
 class MarketData:
-    def __init__(self, *, allow_stale: bool = False, adjusted_db: str = None, style_db: str = None):
+    def __init__(self, *, allow_stale: bool = False, adjusted_db: str = None, valuations_db: str = None):
         self.allow_stale = allow_stale
         self.adjusted_db = adjusted_db
-        self.style_db = style_db
+        self.valuations_db = valuations_db
         self._history: Dict[str, dict] = {}
         self._history_date: Optional[str] = None   # 日线库最新日期；变化后股票池与历史特征一起失效
         self._universe: Optional[List[str]] = None
@@ -237,14 +236,14 @@ class MarketData:
             return {}
         return {} if frame is None else {str(d)[:10]: float(c) for d, c in zip(frame["date"], frame["close"])}
 
-    # ── 基本面 / 行业 / 情绪 ─────────────────────────────────────────
+    # ── 基本面 / 行业 ─────────────────────────────────────────
     def fundamentals(self) -> Dict[str, dict]:
-        """最新一日估值与财报：{code: {pe, pb, roe, np_yoy}}；只覆盖部分股票，读不到返回空。
-        不提供规则账户的多因子分：实测模型会一律按它排序，选股又收敛回规则风格池。"""
-        from strategy.style_shadow import STYLE_SHADOW_DB
+        """最新一日估值与财报：{code: {pe, pb, roe, np_yoy}}；读不到返回空。
+        不提供任何现成的综合打分：实测模型会一律按它排序，等于没有自己选股。"""
+        from data.valuations import VALUATIONS_DB
         out: Dict[str, dict] = {}
         try:
-            with closing(sqlite3.connect(f"file:{self.style_db or STYLE_SHADOW_DB}?mode=ro", uri=True, timeout=10)) as conn:
+            with closing(sqlite3.connect(f"file:{self.valuations_db or VALUATIONS_DB}?mode=ro", uri=True, timeout=10)) as conn:
                 for keys, sql in (
                         (("pe", "pb"), "SELECT code, pe_ttm, pb_mrq FROM valuations WHERE date=(SELECT MAX(date) FROM valuations)"),
                         (("roe", "np_yoy"), "SELECT code, roe, np_yoy FROM fundamentals")):
@@ -259,37 +258,9 @@ class MarketData:
         mapping = load_industry_map()
         return {c: mapping[c] for c in codes if c in mapping}
 
-    def sentiment(self, codes: List[str]) -> dict:
-        """Laya 最近一次文本情绪：{date, market:{positive,neutral,negative}, per_stock:{code:{...}}}。"""
-        try:
-            from strategy.laya_text import load_text_sentiment_summary
-            summary = load_text_sentiment_summary()
-        except Exception:  # noqa: BLE001
-            return {}
-        if not summary:
-            return {}
-        per = summary.get("per_stock") or {}
-        return {"date": summary.get("date"), "market": summary.get("market") or {},
-                "per_stock": {c: per[c] for c in codes if c in per}}
-
     def hold_days(self, buy_date: str, today: str) -> int:
         try:
             from scheduler.market_calendar import get_trading_days
             return max(0, len(get_trading_days(buy_date, today)) - 1)
         except Exception:  # noqa: BLE001
             return 0
-
-    # ── 规则账户净值（只读对照）──────────────────────────────────────
-    def rule_total_assets(self, date: str) -> Optional[float]:
-        from data.database import DB_PATH
-        path = os.environ.get("AGENT_RULE_DB", DB_PATH)
-        try:
-            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as conn:
-                for fmt in (date, date.replace("-", "")):
-                    row = conn.execute("SELECT total_assets FROM daily_snapshots WHERE date=?", (fmt,)).fetchone()
-                    if row and row[0]:
-                        return float(row[0])
-                row = conn.execute("SELECT total_assets FROM account_state WHERE id=1").fetchone()
-                return float(row[0]) if row and row[0] else None
-        except sqlite3.Error:
-            return None

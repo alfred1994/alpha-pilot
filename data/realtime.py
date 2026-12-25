@@ -5,8 +5,7 @@
 """
 import requests
 import re
-from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from typing import List, Optional
 
 TENCENT_URL = "http://qt.gtimg.cn/q="
@@ -110,23 +109,3 @@ def get_realtime(codes) -> List[RealtimeQuote]:
         return results
     except Exception as e:
         return []
-
-
-def get_realtime_batch(codes: List[str], batch_size: int = 50) -> List[RealtimeQuote]:
-    """批量获取（分批请求，避免URL过长）"""
-    results = []
-    for i in range(0, len(codes), batch_size):
-        batch = codes[i:i+batch_size]
-        results.extend(get_realtime(batch))
-    return results
-
-
-# 测试
-if __name__ == "__main__":
-    # 测试几只热门股
-    quotes = get_realtime(["600519", "000001", "300750", "601398"])
-    print(f"\n{'='*70}")
-    print(f"{'代码':<8} {'名称':<8} {'现价':>8} {'涨跌幅':>8} {'成交额(亿)':>10} {'换手率':>6}")
-    print(f"{'='*70}")
-    for q in quotes:
-        print(f"{q.code:<8} {q.name:<8} {q.price:>8.2f} {q.change_pct:>7.2f}% {q.amount/10000:>10.2f} {q.turnover:>5.2f}%")

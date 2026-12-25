@@ -8,9 +8,7 @@ import os
 import re
 import threading
 import time
-from datetime import date, datetime, time as day_time, timedelta, timezone
 
-import pandas as pd
 import requests
 
 
@@ -39,32 +37,8 @@ def normalize_code(code):
     raise ValueError("unsupported A-share code; use explicit six-digit exchange suffix")
 
 
-_TZ = timezone(timedelta(hours=8))
 _LOCK = threading.Lock()
 _LAST_REQUEST = 0.0
-_DAILY_COLUMNS = ["date", "open", "high", "low", "close", "volume", "amount"]
-
-
-def _date_ms(value):
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, date):
-        parsed = datetime.combine(value, day_time())
-    elif isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-        parsed = datetime.strptime(value, "%Y-%m-%d")
-    else:
-        raise ValueError("date must be YYYY-MM-DD or a date/datetime")
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_TZ)
-    return int(parsed.timestamp() * 1000)
-
-
-def _window(start, end):
-    start_ms, end_ms = _date_ms(start), _date_ms(end)
-    # Conservative bound: the server defines a maximum ten-year window.
-    if not 0 <= end_ms - start_ms <= 3650 * 86400000:
-        raise ValueError("date window must be ordered and at most 3650 days")
-    return {"start": start_ms, "end": end_ms}
 
 
 class HiThinkClient:
@@ -169,145 +143,14 @@ class HiThinkClient:
                 "missing_codes": [code for code in codes if code not in {r.get('thscode') for r in items}],
                 "per_symbol_timestamp_available": False}
 
-    def get_snapshot(self, codes):
-        """原始快照，整批时间只留在 batches，不能作为单股执行时效证明。"""
-        return self._batch("/api/a-share/prices/snapshot", codes)
-
-    def get_snapshot_page(self, *, limit=100, offset=0):
-        """全市场单页观察数据；调用方显式控制页数预算。"""
-        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
-            raise ValueError("snapshot page size must be 1..100 and offset nonnegative")
-        data = self._request("/api/a-share/prices/snapshot", {"limit": limit, "offset": offset})
-        return {"source": "hithink", "item": self._items(data), "total": data.get("total"),
-                "batches": [{"offset": offset, "latest_upstream_timestamp_ms": data.get("timestamp")}],
-                "per_symbol_timestamp_available": False}
-
     def get_valuations(self, codes):
         return self._batch("/api/a-share/valuations/snapshot", codes)
-
-    def get_daily(self, code, start_date, end_date, adjust="qfq", *, asset_type="stock"):
-        adjustments = {"qfq": "forward", "hfq": "backward", "none": "none",
-                       "forward": "forward", "backward": "backward"}
-        if adjust not in adjustments:
-            raise ValueError("unsupported adjustment")
-        if asset_type not in ("stock", "index"):
-            raise ValueError("unsupported daily asset type")
-        symbol = normalize_code(code)
-        if asset_type == "index":
-            # 纯000300为沪深300指数，不能按0开头的股票规则映射到SZ。
-            if str(code).strip() == "000300":
-                symbol = "000300.SH"
-        params = dict(thscode=symbol, interval="1d", adjust=adjustments[adjust],
-                      **_window(start_date, end_date))
-        path = "/api/a-share-index/prices/historical" if asset_type == "index" else "/api/a-share/prices/historical"
-        if asset_type == "index":
-            params["adjust"] = "none"
-        data = self._request(path, params)
-        result, rejected = [], 0
-        for row in self._items(data):
-            try:
-                stamp = row["date_ms"]
-                if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
-                    raise ValueError()
-                if not params["start"] <= stamp <= params["end"]:
-                    raise ValueError()
-                raw_prices = [row[key + "_price"] for key in ("open", "high", "low", "close")]
-                if any(isinstance(value, bool) for value in raw_prices):
-                    raise ValueError()
-                values = [float(value) for value in raw_prices]
-                opening, high, low, close = values
-                if not all(math.isfinite(v) and v > 0 for v in values):
-                    raise ValueError()
-                if high < max(opening, low, close) or low > min(opening, high, close):
-                    raise ValueError()
-                optional = []
-                for key in ("volume", "turnover"):
-                    value = row.get(key)
-                    try:
-                        value = float(value) if value is not None and not isinstance(value, bool) else float("nan")
-                    except (TypeError, ValueError, OverflowError):
-                        value = float("nan")
-                    if not math.isfinite(value) or value < 0:
-                        value = float("nan")
-                    optional.append(value)
-                day = datetime.fromtimestamp(stamp / 1000, _TZ).strftime("%Y-%m-%d")
-                result.append([day, *values, *optional])
-            except (KeyError, ValueError, TypeError, OverflowError, OSError):
-                rejected += 1
-        frame = pd.DataFrame(result, columns=_DAILY_COLUMNS)
-        if frame["date"].duplicated().any():
-            raise HiThinkError("HiThink duplicate daily bars")
-        frame = frame.sort_values("date").reset_index(drop=True)
-        frame.attrs.update(source="hithink", adjust=params["adjust"], volume_unit="shares",
-                           amount_unit="CNY", rejected_rows=rejected,
-                           upstream_timestamp_ms=data.get("timestamp"))
-        return frame
-
-    def get_dragon_tiger(self, date=None):
-        params = {"board_type": "all"}
-        if date:
-            params["date"] = datetime.strptime(str(date).replace("-", ""), "%Y%m%d").strftime("%Y-%m-%d")
-        data = self._request("/api/a-share/special-data/dragon-tiger-list", params)
-        rows = data.get("stock_items")
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise HiThinkError("HiThink invalid dragon tiger list")
-        return data
-
-    def get_limit_down(self, date):
-        """最多五页完整跌停池；date_ms为上海时区零点，不能传未定义的date。"""
-        day = datetime.strptime(str(date).replace("-", ""), "%Y%m%d")
-        params = {"date_ms": _date_ms(day), "page": 1, "size": 200}
-        data = self._request("/api/a-share/special-data/limit-down-pool", params)
-        pagination = data.get("pagination") or {}
-        total, pages = pagination.get("total"), pagination.get("pages")
-        if (type(total) is not int or total < 0 or type(pages) is not int or pages < 0):
-            raise HiThinkError("HiThink invalid limit down pagination")
-        if total > 1000 or pages > 5:
-            raise HiThinkError("HiThink limit down pool exceeds page budget")
-        rows = list(self._items(data))
-        for page in range(2, pages + 1):
-            more = self._request("/api/a-share/special-data/limit-down-pool", dict(params, page=page))
-            if (more.get("pagination") or {}).get("total") != total:
-                raise HiThinkError("HiThink limit down pool changed during pagination")
-            rows.extend(self._items(more))
-        if len(rows) != total or len({row.get("thscode") for row in rows}) != total:
-            raise HiThinkError("HiThink incomplete limit down pool")
-        return dict(data, item=rows)
-
-    def get_financials(self, code, statement="income-statements", period="annual", *,
-                       limit=None, start_date=None, end_date=None):
-        if statement not in ("income-statements", "balance-sheets", "cash-flow-statements"):
-            raise ValueError("unsupported financial statement")
-        if period not in ("annual", "quarterly"):
-            raise ValueError("unsupported report period")
-        params = {"thscode": normalize_code(code), "period": period}
-        if start_date is not None or end_date is not None:
-            if start_date is None or end_date is None or limit is not None:
-                raise ValueError("financial date range requires both dates and no limit")
-            params.update(_window(start_date, end_date))
-        else:
-            limit = 4 if limit is None else limit
-            if type(limit) is not int or not 1 <= limit <= 20:
-                raise ValueError("financial limit must be between one and twenty")
-            params["limit"] = limit
-        data = self._request("/api/a-share/financials/" + statement, params)
-        self._items(data)
-        return data
 
     def get_indicators(self, code, report):
         if not isinstance(report, str) or not re.fullmatch(r"[0-9]{4}-[1-4]", report):
             raise ValueError("report must be YYYY-quarter")
         return self._request("/api/a-share/financials/indicators",
                              {"thscode": normalize_code(code), "report": report})
-
-    def get_tickers(self, *, asset_type="a-share", limit=1000, offset=0):
-        if asset_type not in ("a-share", "a-share-index", "fund-otc", "fund-etf", "fund-lof"):
-            raise ValueError("unsupported asset type")
-        if type(limit) is not int or not 1 <= limit <= 10000 or type(offset) is not int or offset < 0:
-            raise ValueError("invalid pagination")
-        data = self._request("/api/meta/tickers/list", dict(asset_type=asset_type, limit=limit, offset=offset))
-        self._items(data)
-        return data
 
     def get_market_dump(self, kind="daily-k-10d"):
         """仅获取短期有效下载链接元信息，不下载或执行任何内容。"""

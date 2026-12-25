@@ -58,15 +58,11 @@ jobs:
       HERMES_SSH_PORT: ${{ vars.HERMES_SSH_PORT || '22' }}
       HERMES_PROJECT_DIR: ${{ vars.HERMES_PROJECT_DIR || '/home/ubuntu/projects/alpha-pilot' }}
       HERMES_BRANCH: main
-      HERMES_USER_UNITS: ${{ vars.HERMES_USER_UNITS || 'alpha-pilot-auto.service alpha-pilot-auto-restart.timer alpha-pilot-doctor.timer alpha-pilot-report.timer alpha-pilot-status.timer alpha-pilot-research.timer alpha-pilot-pooled-ml.timer' }}
-      HERMES_SYSTEM_UNITS: ${{ vars.HERMES_SYSTEM_UNITS || '' }}
       HERMES_PYTHON_CMD: ${{ vars.HERMES_PYTHON_CMD || 'python3' }}
-      HERMES_RUN_INSTALL_SYSTEMD: ${{ vars.HERMES_RUN_INSTALL_SYSTEMD || 'true' }}
       HERMES_HEALTH_URL: ${{ vars.HERMES_HEALTH_URL || 'https://alphapilot.pp.ua/api/status' }}
       HERMES_REPO_URL: https://github.com/${{ github.repository }}.git
       HERMES_REPO_TOKEN: ${{ secrets.HERMES_REPO_TOKEN || github.token }}
-      HERMES_RESTART_WEB: ${{ vars.HERMES_RESTART_WEB || 'true' }}
-      HERMES_WEB_HOST: ${{ vars.HERMES_WEB_HOST || '0.0.0.0' }}
+      HERMES_WEB_HOST: ${{ vars.HERMES_WEB_HOST || '127.0.0.1' }}
       HERMES_WEB_PORT: ${{ vars.HERMES_WEB_PORT || '8000' }}
       HERMES_PUBLIC_ORIGIN: ${{ vars.HERMES_PUBLIC_ORIGIN || 'https://alphapilot.pp.ua' }}
       HERMES_DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -113,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           quote() { printf '%q' "$1"; }
-          remote_cmd="bash -s -- $(quote "$HERMES_PROJECT_DIR") $(quote "$HERMES_BRANCH") $(quote "$HERMES_USER_UNITS") $(quote "$HERMES_SYSTEM_UNITS") $(quote "$HERMES_PYTHON_CMD") $(quote "$HERMES_RUN_INSTALL_SYSTEMD") $(quote "$HERMES_REPO_URL") $(quote "$HERMES_REPO_TOKEN") $(quote "$HERMES_RESTART_WEB") $(quote "$HERMES_WEB_HOST") $(quote "$HERMES_WEB_PORT") $(quote "$HERMES_PUBLIC_ORIGIN") $(quote "$HERMES_DEPLOY_SHA")"
+          remote_cmd="bash -s -- $(quote "$HERMES_PROJECT_DIR") $(quote "$HERMES_BRANCH") $(quote "$HERMES_PYTHON_CMD") $(quote "$HERMES_REPO_URL") $(quote "$HERMES_REPO_TOKEN") $(quote "$HERMES_WEB_HOST") $(quote "$HERMES_WEB_PORT") $(quote "$HERMES_PUBLIC_ORIGIN") $(quote "$HERMES_DEPLOY_SHA")"
           if [ -n "${HERMES_SSH_PRIVATE_KEY:-}" ]; then
             ssh -p "$HERMES_SSH_PORT" \
               -o BatchMode=yes \

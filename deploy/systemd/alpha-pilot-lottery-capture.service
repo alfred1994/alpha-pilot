@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 体彩NBA收盘线与比分采集结算
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --lottery-capture
+Type=oneshot
+TimeoutStartSec=360

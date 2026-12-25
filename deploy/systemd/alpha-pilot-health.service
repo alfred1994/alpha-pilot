@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 健康检查与 Telegram 告警
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --health --notify
+Type=oneshot
+TimeoutStartSec=120

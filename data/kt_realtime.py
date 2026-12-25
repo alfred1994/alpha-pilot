@@ -1,20 +1,6 @@
-"""
-KT 实时行情适配器 - 新浪公开快照 + 腾讯公开K线
-====================================================================
-只读的公开行情快照和轮询客户端；不保证实时、完整或可用于交易。
+"""新浪公开快照 + 腾讯公开 K 线适配器：只读，不保证实时与完整。
 
-与 data/realtime.py（腾讯 qt.gtimg.cn 源）的分工:
-  - 本模块: 批量快照（一次请求60只）、五档买卖盘、沪深京/ETF/转债/指数
-    覆盖、data_valid/amount_status 数据质量标注、1m~周K线。
-    但不提供 pe/turnover/market_cap（新浪快照无此字段）。
-  - data/realtime.py: 提供 pe/turnover/market_cap（decision.py、
-    market_timing.py 的估值逻辑依赖），作为本模块失败时的回退源。
-
-来源: 外部 KTRealtimeClient 脚本移植，相对原版的差异:
-  - print() 改为 logging（项目约定）
-  - 移除 kt_data_engine 本地缓存（本项目不存在该依赖；
-    up_limit/down_limit/limit_count 列保留为 NaN，供后续涨跌停逻辑填充）
-====================================================================
+快照用来补腾讯实时行情（data/realtime.py）缺的股票，不含换手率、量比与市值；K 线用于沪深300 日线。
 """
 import concurrent.futures
 import datetime as dt
@@ -23,7 +9,6 @@ import logging
 import math
 import re
 import threading
-import time
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
@@ -35,7 +20,6 @@ logger = logging.getLogger("data.kt_realtime")
 
 
 class KTRealtimeClient:
-    """公开源适配器。start_stream 是轮询，不是交易所推送流。"""
 
     TICK_COLUMNS = [
         "market", "code", "symbol", "sec_type", "name",
@@ -64,11 +48,6 @@ class KTRealtimeClient:
         if isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= 32:
             raise ValueError("max_workers 必须是 1 到 32 的整数")
         self.max_workers = max_workers
-        self._stream_lock = threading.RLock()
-        self._streaming = False
-        self._stream_thread: Optional[threading.Thread] = None
-        self._stream_stop_event: Optional[threading.Event] = None
-        self._last_tick_cache: Dict[str, Tuple] = {}
 
     @staticmethod
     def _finite_float(value) -> Optional[float]:
@@ -378,112 +357,6 @@ class KTRealtimeClient:
         frame.attrs.update({"source": "tencent_gtimg", "adjustment": adjustment, "returned_count": len(frame), "source_errors": []})
         return frame
 
-    @classmethod
-    def _delta_signature(cls, row: Dict) -> Tuple:
-        """价格、成交量/额及五档任一价格或数量变化都会触发 delta。"""
-        keys = ["price", "volume_raw", "amount_yuan"]
-        for side in ("bid", "ask"):
-            for level in range(1, 6):
-                keys.extend((f"{side}{level}_p", f"{side}{level}_v"))
-        return tuple(cls._finite_float(row.get(key)) for key in keys)
-
-    def start_stream(self, codes: List[str], on_tick: Optional[Callable[[dict], None]] = None,
-                     on_batch: Optional[Callable[[pd.DataFrame], None]] = None, interval: float = 0.5,
-                     only_delta: bool = True, on_error: Optional[Callable[[str], None]] = None) -> bool:
-        """启动后台轮询，返回是否真正启动；on_batch 是每轮快照而非新行情计数。"""
-        interval_value = self._finite_float(interval)
-        if interval_value is None or not 0 < interval_value <= 3600:
-            raise ValueError("interval 必须是大于 0 且不超过 3600 秒的有限数")
-        try:
-            symbols = [self.normalize_security(raw_code)[2] for raw_code in list(codes)]
-        except TypeError as exc:
-            raise ValueError("codes 必须是代码列表") from exc
-        if not symbols:
-            raise ValueError("流监听标的不能为空")
-        with self._stream_lock:
-            if self._stream_thread is not None and self._stream_thread.is_alive():
-                logger.warning("行情轮询仍在运行或停止中，旧线程退出前不能重启。")
-                return False
-            self._last_tick_cache.clear()
-            stop_event = threading.Event()  # 每次生命周期独立 Event，杜绝旧线程复活。
-            self._stream_stop_event, self._streaming = stop_event, True
-
-            def worker():
-                try:
-                    while not stop_event.is_set():
-                        frame = self.get_realtime_tick(symbols, on_error=on_error)
-                        if stop_event.is_set():
-                            break
-                        if not frame.empty and on_batch is not None:
-                            try:
-                                on_batch(frame)
-                            except Exception as exc:
-                                self._notify_error(on_error, f"on_batch 回调异常 ({type(exc).__name__})")
-                        if not frame.empty and on_tick is not None:
-                            for row in frame.to_dict(orient="records"):
-                                if stop_event.is_set():
-                                    break
-                                signature, symbol = self._delta_signature(row), row["symbol"]
-                                if only_delta and self._last_tick_cache.get(symbol) == signature:
-                                    continue
-                                if only_delta:
-                                    self._last_tick_cache[symbol] = signature
-                                try:
-                                    on_tick(row)
-                                except Exception as exc:
-                                    self._notify_error(on_error, f"on_tick 回调异常 ({type(exc).__name__})")
-                        stop_event.wait(interval_value)
-                except Exception as exc:
-                    self._notify_error(on_error, f"行情轮询异常 ({type(exc).__name__})")
-                finally:
-                    with self._stream_lock:
-                        if self._stream_stop_event is stop_event:
-                            self._streaming = False
-                            self._stream_thread = None
-                            self._stream_stop_event = None
-                            self._last_tick_cache.clear()
-
-            thread = threading.Thread(target=worker, daemon=True, name="KTRealtimeStream")
-            self._stream_thread = thread
-            thread.start()
-        logger.info("行情轮询已启动 (标的数: %d, 间隔: %gs)。", len(symbols), interval_value)
-        return True
-
-    def stop_stream(self, timeout: float = 5.0) -> bool:
-        """请求停止；仅线程已退出时返回 True。支持在回调中安全调用。"""
-        timeout_value = self._finite_float(timeout)
-        if timeout_value is None or not 0 <= timeout_value <= 60:
-            raise ValueError("timeout 必须是 0 到 60 秒的有限数")
-        with self._stream_lock:
-            thread, event = self._stream_thread, self._stream_stop_event
-            if thread is None:
-                self._streaming = False
-                self._last_tick_cache.clear()
-                logger.info("行情轮询未运行。")
-                return True
-            if event is not None:
-                event.set()
-            self._streaming = False
-        if thread is threading.current_thread():
-            logger.info("已在回调线程内请求停止；当前回调返回后退出。")
-            return False
-        thread.join(timeout=timeout_value)
-        stopped = not thread.is_alive()
-        if stopped:
-            with self._stream_lock:
-                # 旧 worker 的 finally 已清理自己的缓存。仅当仍是同一生命周期时
-                # 才允许这里清理，避免与刚启动的新轮询竞争。
-                if self._stream_stop_event is event:
-                    self._last_tick_cache.clear()
-            logger.info("行情轮询已停止。")
-        else:
-            logger.warning("停止请求已发出，但线程尚未退出；退出前禁止重启。")
-        return stopped
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 项目适配层: KT 快照 → data.realtime.RealtimeQuote
-# ═══════════════════════════════════════════════════════════════════
 
 _default_client: Optional[KTRealtimeClient] = None
 _client_lock = threading.Lock()
@@ -496,75 +369,3 @@ def get_kt_client() -> KTRealtimeClient:
         if _default_client is None:
             _default_client = KTRealtimeClient()
         return _default_client
-
-
-def _nz(value, default: float = 0.0) -> float:
-    """NaN/None → default，其余转 float。"""
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return default
-    return result if math.isfinite(result) else default
-
-
-def get_realtime_quotes(codes) -> List["RealtimeQuote"]:
-    """批量获取实时快照，返回项目通用 RealtimeQuote 列表。
-
-    - 时间戳校验失败 (data_valid=False) 的快照不进入执行链
-    - 新浪源无 pe/turnover/market_cap，填 0；依赖 pe 的估值逻辑
-      请继续使用 data.realtime.get_realtime（腾讯源）
-    - 成交额统一为万元口径（与腾讯源 RealtimeQuote.amount 一致）
-    - 全部代码解析或请求失败时返回空列表，由调用方决定回退
-    """
-    from data.realtime import RealtimeQuote  # 延迟导入避免循环依赖
-
-    try:
-        frame = get_kt_client().get_realtime_tick(codes)
-    except Exception as exc:
-        logger.warning("KT 快照获取失败: %s", exc)
-        return []
-    missing = frame.attrs.get("missing_symbols") or []
-    errors = frame.attrs.get("source_errors") or []
-    if missing:
-        logger.debug("KT 快照缺失标的: %s", missing)
-    if errors:
-        logger.debug("KT 快照源错误: %s", errors)
-    if frame.empty:
-        return []
-
-    quotes = []
-    for row in frame.to_dict(orient="records"):
-        if not row.get("data_valid"):
-            logger.debug("KT 快照时间戳无效，跳过: %s (%s)", row.get("symbol"), row.get("invalid_reason"))
-            continue
-        quotes.append(RealtimeQuote(
-            code=str(row.get("code") or ""),
-            name=str(row.get("name") or ""),
-            price=_nz(row.get("price")),
-            open=_nz(row.get("open")),
-            close_prev=_nz(row.get("pre_close")),
-            high=_nz(row.get("high")),
-            low=_nz(row.get("low")),
-            volume=int(_nz(row.get("volume_hand"))),
-            amount=_nz(row.get("amount_yuan")) / 10000.0,  # 元 → 万元
-            change=_nz(row.get("change")),
-            change_pct=_nz(row.get("pct_change")),
-            turnover=0.0,
-            pe=0.0,
-            market_cap=0.0,
-            timestamp=str(row.get("time") or ""),
-        ))
-    return quotes
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    client = get_kt_client()
-    pool = ["600000", "113042", "sh000001", "sz399001", "920002"]
-    started = time.perf_counter()
-    ticks = client.get_realtime_tick(pool)
-    print(f"请求 {len(pool)} 个，返回 {len(ticks)} 个，耗时 {(time.perf_counter()-started)*1000:.1f} ms")
-    if not ticks.empty:
-        print(ticks[["symbol", "name", "sec_type", "price", "data_valid"]].to_string(index=False))
-    for quote in get_realtime_quotes(["600000"]):
-        print(f"适配层: {quote.code} {quote.name} price={quote.price} amount(万)={quote.amount:.1f}")

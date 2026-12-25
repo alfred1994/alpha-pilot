@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 每 10 分钟健康检查
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=false
+
+[Install]
+WantedBy=timers.target

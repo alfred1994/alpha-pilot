@@ -1,7 +1,7 @@
-"""股票 → 证监会行业分类的本地缓存（风格池行业集中度上限使用）。
+"""股票 → 证监会行业分类的本地缓存（单行业持仓上限与行业涨跌统计使用）。
 
-盘中只读 ``data/industry_map.json``，绝不联网。盘后由 ``refresh_industry_map`` 只为
-持仓、最新风格池与日线库全部股票里缓存缺失的代码补行业（Baostock 逐只查询）并合并写入。
+盘中只读 ``data/industry_map.json``，绝不联网。盘后由 ``refresh_industry_map`` 为日线库里缓存缺失的股票
+补行业（Baostock 逐只查询）并合并写入。
 不用全市场批量接口：生产服务器上会被服务端中途断会话、返回残缺数据；逐只查询分批合并写入，中断也保留进度。
 行业归属极少变化，已缓存的代码不重复查询，也永不被残缺结果覆盖。
 缺失或读取失败时，调用方把“行业未知”的股票视为不受限。
@@ -9,17 +9,15 @@
 import json
 import logging
 import os
-import sqlite3
 import time
-from contextlib import closing
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, Optional
 
 logger = logging.getLogger("data.industry_map")
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 INDUSTRY_MAP_PATH = os.path.join(DATA_DIR, "industry_map.json")
 CHUNK = 200   # 每批只数；单只约 0.3 秒，低于查询子进程 300 秒的硬超时
-DAILY_REFRESH_BUDGET = int(os.environ.get("INDUSTRY_REFRESH_BUDGET", "800"))
+DAILY_REFRESH_BUDGET = 800
 _cache = {"path": None, "mtime": None, "map": {}}
 
 
@@ -42,49 +40,6 @@ def load_industry_map(path: str = None) -> Dict[str, str]:
     return mapping
 
 
-def live_codes() -> List[str]:
-    """按优先级去重保序返回需要行业的代码：当前持仓（规则账户+AI账户） → 最新风格池候选 → 日线库最新交易日其余股票。"""
-    from config import STYLE_LIVE_STYLES
-    ordered: List[str] = []
-    seen = set()
-
-    def _extend(items):
-        for item in items:
-            code = str(item)
-            if code and code not in seen:
-                seen.add(code)
-                ordered.append(code)
-
-    try:
-        from execution.paper_account import PaperAccount
-        _extend(PaperAccount().positions or {})
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("读取持仓失败，行业缓存只覆盖风格池: %s", exc)
-    agent_db = os.path.join(DATA_DIR, "ai_agent.db")
-    if os.path.exists(agent_db):
-        try:
-            with closing(sqlite3.connect(f"file:{agent_db}?mode=ro", uri=True, timeout=30)) as conn:
-                _extend(r[0] for r in conn.execute("SELECT code FROM positions"))
-        except sqlite3.Error:
-            pass
-    try:
-        from strategy.style_shadow import STYLE_SHADOW_DB
-        marks = ",".join("?" * len(STYLE_LIVE_STYLES))
-        with closing(sqlite3.connect(f"file:{STYLE_SHADOW_DB}?mode=ro", uri=True, timeout=30)) as conn:
-            _extend(sorted(r[0] for r in conn.execute(
-                f"SELECT DISTINCT code FROM style_candidates WHERE style IN ({marks}) "
-                f"AND date=(SELECT MAX(date) FROM style_candidates)", tuple(STYLE_LIVE_STYLES))))
-    except sqlite3.Error as exc:
-        logger.warning("读取风格池失败，行业缓存只覆盖持仓: %s", exc)
-    try:
-        from data import adjusted_daily
-        with closing(adjusted_daily.connect(readonly=True)) as conn:
-            _extend(sorted(r[0] for r in conn.execute("SELECT code FROM bars WHERE date=(SELECT MAX(date) FROM bars)")))
-    except (FileNotFoundError, sqlite3.Error) as exc:
-        logger.warning("读取日线库失败，行业缓存不含全市场: %s", exc)
-    return ordered
-
-
 def refresh_industry_map(codes: Iterable[str], path: str = None, *, fetch=None,
                          max_fetch: Optional[int] = None) -> Optional[int]:
     """为 codes 中缓存缺失的代码补行业并合并写入；返回新增条数，没有缺口返回 0，整体拉取失败返回 None。
@@ -103,7 +58,7 @@ def refresh_industry_map(codes: Iterable[str], path: str = None, *, fetch=None,
     if not ordered_missing:
         return 0
     if fetch is None:
-        from data.history import query_baostock_stock_industry as fetch
+        from data.baostock_client import query_baostock_stock_industry as fetch
     added = {}
     for start in range(0, len(ordered_missing), CHUNK):
         batch = sorted(ordered_missing[start:start + CHUNK])

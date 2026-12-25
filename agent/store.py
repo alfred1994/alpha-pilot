@@ -28,7 +28,7 @@ SCHEMA = (
         decision_id TEXT, updated_at TEXT, PRIMARY KEY (agent_id, code))""",
     """CREATE TABLE IF NOT EXISTS agent_snapshots (
         agent_id TEXT NOT NULL, date TEXT NOT NULL, total_assets REAL, cash REAL, exposure REAL,
-        position_count INTEGER, hs300_close REAL, rule_total_assets REAL, created_at TEXT,
+        position_count INTEGER, hs300_close REAL, created_at TEXT,
         PRIMARY KEY (agent_id, date))""",
     """CREATE TABLE IF NOT EXISTS agent_playbook (
         id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, created TEXT NOT NULL,
@@ -58,8 +58,10 @@ def _j(value) -> str:
 
 
 class AgentStore:
-    def __init__(self, db_path: str, agent_id: str):
-        self.db_path, self.agent_id = db_path, agent_id
+    def __init__(self, db_path: str, agent_id: str, readonly: bool = False):
+        self.db_path, self.agent_id, self.readonly = db_path, agent_id, readonly
+        if readonly:
+            return
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         with closing(self._connect()) as conn:
             for statement in SCHEMA:
@@ -67,7 +69,8 @@ class AgentStore:
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = (sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30) if self.readonly
+                else sqlite3.connect(self.db_path, timeout=30))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
@@ -217,10 +220,9 @@ class AgentStore:
     def upsert_snapshot(self, date: str, **values):
         self._run(
             "INSERT OR REPLACE INTO agent_snapshots (agent_id, date, total_assets, cash, exposure, position_count, "
-            "hs300_close, rule_total_assets, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            "hs300_close, created_at) VALUES (?,?,?,?,?,?,?,?)",
             (self.agent_id, date, values.get("total_assets"), values.get("cash"), values.get("exposure"),
-             values.get("position_count"), values.get("hs300_close"), values.get("rule_total_assets"),
-             values.get("created_at")))
+             values.get("position_count"), values.get("hs300_close"), values.get("created_at")))
 
     def last_snapshot_before(self, date: str) -> Optional[dict]:
         return self._one("SELECT * FROM agent_snapshots WHERE agent_id=? AND date<? ORDER BY date DESC LIMIT 1",

@@ -7,7 +7,7 @@
 """
 import sqlite3
 from datetime import date, timedelta
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 

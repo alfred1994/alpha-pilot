@@ -1,0 +1,15 @@
+[Unit]
+Description=AlphaPilot 只读看板
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --web --host @WEB_HOST@ --port @WEB_PORT@
+Type=simple
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

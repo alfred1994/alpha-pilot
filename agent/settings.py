@@ -26,7 +26,7 @@ def _int(env: Mapping, key: str, default: int) -> int:
 class AgentSettings:
     agent_id: str = DEFAULT_AGENT_ID
     db_path: str = ""
-    state_dir: str = ""            # 账户 JSON 备份 / 风控状态 / 单实例锁，与规则账户目录隔离
+    state_dir: str = ""            # 账户 JSON 备份 / 暂停开关 / 单实例锁
     initial_cash: float = 100_000.0
     model: str = ""
     enabled: bool = False

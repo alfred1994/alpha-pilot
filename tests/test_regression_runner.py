@@ -13,10 +13,10 @@ spec.loader.exec_module(runner)
 
 
 class RegressionRunnerTests(unittest.TestCase):
-    def test_new_regression_is_discovered_and_live_integrations_are_excluded(self):
+    def test_new_regression_is_discovered(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("test_new_contract.py", "test_low_position.py", "test_phase1.py", "helper.py"):
+            for name in ("test_new_contract.py", "helper.py"):
                 (root / name).touch()
             self.assertEqual([path.name for path in runner.discover_tests(root)], ["test_new_contract.py"])
 

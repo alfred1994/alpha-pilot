@@ -1,14 +1,18 @@
 """模型调用与输出解析。
 
-HTTP 复用 strategy.mimo_client.post_chat_completion（子进程硬超时）与 llm_trader 里的 DeepSeek 配置；
-模型名由 AGENT_LLM_MODEL 覆盖。解析层只保留白名单字段：模型给出的任何价格字段（除自己的
+DeepSeek 的 OpenAI 兼容接口（DEEPSEEK_API_KEY / DEEPSEEK_BASE_URL），模型名由 AGENT_LLM_MODEL 覆盖。解析层只保留白名单字段：模型给出的任何价格字段（除自己的
 止损/止盈计划外）在这里就被丢弃，成交价永远来自系统行情。
 """
 import json
 import logging
+import multiprocessing as mp
+import os
+import queue
 import re
 import time
 from typing import Dict, List, Optional, Tuple
+
+import requests
 
 logger = logging.getLogger("agent.llm")
 
@@ -45,16 +49,46 @@ OUTPUT_SPEC = """【输出格式】只返回一个 JSON 对象（json）：
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ACTION_ALIASES = {"买入": "buy", "买": "buy", "卖出": "sell", "卖": "sell", "持有": "hold", "观望": "hold"}
 MAX_ACTIONS = 20
+DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
+CONNECT_TIMEOUT = 10
+
+
+def _post(url: str, headers: dict, payload: dict, timeout: int, out=None) -> dict:
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=(CONNECT_TIMEOUT, timeout))
+        resp.raise_for_status()
+        result = {"data": resp.json()}
+    except Exception as exc:  # noqa: BLE001
+        result = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    if out is not None:
+        out.put(result)
+    return result
+
+
+def _post_guarded(url: str, headers: dict, payload: dict, timeout: int) -> dict:
+    """requests 的超时只管单次读写，服务端慢速吐字时会无限拖延；POSIX 下放进子进程，超过硬超时直接终止。"""
+    if os.name == "nt":
+        return _post(url, headers, payload, timeout)
+    ctx = mp.get_context("fork")
+    out = ctx.Queue(maxsize=1)
+    proc = ctx.Process(target=_post, args=(url, headers, payload, timeout, out), daemon=True)
+    proc.start()
+    try:
+        return out.get(timeout=timeout + 5)
+    except queue.Empty:
+        return {"error": f"超过硬超时 {timeout + 5}s"}
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+        proc.join(3)
 
 
 def call_model(system: str, user: str, *, model: str, timeout: int, max_tokens: int) -> Dict:
     """返回 {content, model, usage, latency_ms, error}；任何失败 content=None 且 error 说明原因。"""
-    from strategy import llm_trader as lt
-    from strategy.mimo_client import post_chat_completion
-
     started = time.time()
     out = {"content": None, "model": model, "usage": {}, "latency_ms": 0, "error": None}
-    if not lt.DEEPSEEK_API_KEY:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+    if not api_key:
         out["error"] = "DEEPSEEK_API_KEY 未设置"
         return out
     payload = {
@@ -64,14 +98,12 @@ def call_model(system: str, user: str, *, model: str, timeout: int, max_tokens: 
         "max_tokens": max_tokens,
         "temperature": 0.3,
     }
-    try:
-        data = post_chat_completion(payload=payload, base_url=lt.DEEPSEEK_BASE_URL, api_key=lt.DEEPSEEK_API_KEY,
-                                    http_timeout=timeout, hard_timeout=timeout + 5)
-    except Exception as exc:  # noqa: BLE001
-        data, out["error"] = None, f"调用异常: {type(exc).__name__}"
+    result = _post_guarded(f"{(os.environ.get('DEEPSEEK_BASE_URL') or DEFAULT_BASE_URL).rstrip('/')}/chat/completions",
+                           {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, payload, timeout)
+    data = result.get("data")
     out["latency_ms"] = int((time.time() - started) * 1000)
     if not data:
-        out["error"] = out["error"] or "模型无响应或超时"
+        out["error"] = f"模型调用失败: {result.get('error') or '空响应'}"
         return out
     try:
         out["content"] = (data["choices"][0]["message"].get("content") or "").strip() or None

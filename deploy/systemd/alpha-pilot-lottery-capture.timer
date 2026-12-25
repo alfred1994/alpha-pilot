@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 体彩NBA采集（16:00至次日14:30每30分钟）
+
+[Timer]
+OnCalendar=*-*-* 00..14,16..23:00,30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

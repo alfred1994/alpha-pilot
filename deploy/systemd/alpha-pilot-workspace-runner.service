@@ -1,0 +1,15 @@
+[Unit]
+Description=AlphaPilot 客户工作区策略执行（纸面）
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh -m services.workspace_runner --interval 60
+Type=simple
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

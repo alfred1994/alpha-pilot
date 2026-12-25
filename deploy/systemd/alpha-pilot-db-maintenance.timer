@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 每日数据库备份
+
+[Timer]
+OnCalendar=*-*-* 23:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

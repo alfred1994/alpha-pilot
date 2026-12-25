@@ -1,101 +1,51 @@
-#!/usr/bin/env python3
-"""数据库维护任务回归测试。"""
+"""备份：可还原、按库轮换、损坏的库报错且不挤掉旧备份。"""
 import os
 import sqlite3
 import sys
 import tempfile
+import unittest
+from contextlib import closing
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from data.db_maintenance import run_db_maintenance
+from data import db_maintenance as dm
 
 
-def assert_true(condition, message):
-    if not condition:
-        raise AssertionError(message)
-    print(f"  OK {message}")
+class DbMaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.backups = folder.name, os.path.join(folder.name, "backups")
+        self.db = os.path.join(self.root, "a.db")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("CREATE TABLE t (x)")
+            conn.execute("INSERT INTO t VALUES (42)")
+            conn.commit()
 
+    def test_backup_is_restorable_and_rotated_per_database(self):
+        os.makedirs(self.backups)
+        for i in range(9):
+            open(os.path.join(self.backups, f"a_2020010{i}_000000.db"), "w").close()
+        open(os.path.join(self.backups, "b_20200101_000000.db"), "w").close()
+        out = dm.run_db_maintenance({"a": self.db, "b": os.path.join(self.root, "none.db")}, self.backups)
+        self.assertEqual((out["errors"], out["databases"]["b"]["status"]), ([], "missing"))
+        with closing(sqlite3.connect(out["databases"]["a"]["backup"])) as conn:
+            self.assertEqual(conn.execute("SELECT x FROM t").fetchone(), (42,))
+        names = os.listdir(self.backups)
+        self.assertEqual((sum(n.startswith("a_") for n in names), sum(n.startswith("b_") for n in names)), (dm.BACKUP_KEEP_COUNT, 1))
 
-def temp_path(suffix):
-    item = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-    path = item.name
-    item.close()
-    os.unlink(path)
-    return path
+    def test_corrupt_database_is_an_error_and_not_backed_up(self):
+        with open(self.db, "wb") as f:
+            f.write(b"not a database" * 100)
+        out = dm.run_db_maintenance({"a": self.db}, self.backups)
+        self.assertEqual((len(out["errors"]), out["databases"]["a"]["status"], os.path.exists(self.backups)), (1, "corrupt", False))
 
-
-def cleanup(*paths):
-    for path in paths:
-        if os.path.exists(path):
-            os.unlink(path)
-
-
-def _make_db(db_path):
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-    c.execute("""CREATE TABLE auto_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, event_type TEXT,
-        status TEXT, actions TEXT, details TEXT, error TEXT, created_at TEXT)""")
-    c.execute("""CREATE TABLE trade_plan_executions (
-        plan_id TEXT PRIMARY KEY, plan_date TEXT, payload_hash TEXT,
-        status TEXT, claimed_at TEXT, completed_at TEXT, error TEXT)""")
-    c.execute("INSERT INTO auto_events (created_at, event_type) VALUES ('2026-01-01T10:00:00', 'old')")
-    c.execute("INSERT INTO auto_events (created_at, event_type) VALUES (?, 'fresh')",
-              (__import__('datetime').datetime.now().isoformat(),))
-    c.execute("INSERT INTO trade_plan_executions (plan_id, plan_date, status) VALUES ('p1', '2026-01-01', 'completed')")
-    conn.commit()
-    conn.close()
-
-
-def test_maintenance_backup_and_prune():
-    print("测试1: 备份+完整性+运维日志清理")
-    db_path = temp_path("_maint.db")
-    backup_dir = tempfile.mkdtemp(prefix="_bak_")
-    try:
-        _make_db(db_path)
-        result = run_db_maintenance(
-            db_path=db_path, backup=True, prune=True, vacuum=False,
-            backup_dir=backup_dir,
-        )
-        assert_true(result["status"] == "ok", "维护状态ok")
-        assert_true(result["integrity"]["ok"], "完整性检查通过")
-        assert_true("backup" in result, "执行了备份")
-        assert_true(result["pruned"]["auto_events"] == 1, "过期auto_events清理1条")
-        assert_true(result["pruned"]["trade_plan_executions"] == 1, "过期计划执行清理1条")
-
-        conn = sqlite3.connect(db_path)
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM auto_events")
-        assert_true(c.fetchone()[0] == 1, "新鲜记录保留")
-        conn.close()
-
-        backups = [f for f in os.listdir(backup_dir) if f.startswith("quant_")]
-        assert_true(len(backups) == 1, f"备份文件存在({backups})")
-    finally:
-        cleanup(db_path)
-
-
-def test_corrupt_db_refuses_prune():
-    print("测试2: 损坏库拒绝清理")
-    db_path = temp_path("_corrupt.db")
-    backup_dir = tempfile.mkdtemp(prefix="_bak2_")
-    try:
-        with open(db_path, "wb") as f:
-            f.write(b"this is not a sqlite database" * 100)
-        result = run_db_maintenance(
-            db_path=db_path, backup=False, prune=True, backup_dir=backup_dir,
-        )
-        assert_true(result["status"] == "corrupt", "损坏库标记corrupt")
-        assert_true("pruned" not in result, "损坏库不执行清理")
-    finally:
-        cleanup(db_path)
-
-
-def main():
-    test_maintenance_backup_and_prune()
-    test_corrupt_db_refuses_prune()
-    print("\n数据库维护测试全部通过")
+    def test_default_set_covers_every_ledger(self):
+        with patch.dict(os.environ, {"AGENT_DB": self.db}):
+            self.assertEqual(set(dm.databases()), {"ai_agent", "workspace", "lottery"})
+            self.assertEqual(dm.databases()["ai_agent"], os.path.abspath(self.db))
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main()

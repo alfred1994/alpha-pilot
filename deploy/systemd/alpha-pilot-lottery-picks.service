@@ -1,0 +1,9 @@
+[Unit]
+Description=AlphaPilot 体彩NBA纸面出单（不下单）
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --lottery-picks
+Type=oneshot
+TimeoutStartSec=360

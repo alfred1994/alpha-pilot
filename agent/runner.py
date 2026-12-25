@@ -12,7 +12,9 @@ from typing import Callable, Optional
 
 from agent import reflect
 from agent.engine import AgentEngine, assert_paper_mode
+from agent.lock import InstanceLock
 from agent.settings import AgentSettings
+from scheduler.control import is_auto_paused
 
 logger = logging.getLogger("agent.runner")
 SESSIONS = ((dtime(9, 30), dtime(11, 30)), (dtime(13, 0), dtime(15, 0)))
@@ -119,14 +121,21 @@ def after_close(engine: AgentEngine, now: datetime):
         logger.info("每日复盘 %s: %s", today, out["status"])
 
 
+def control_file(settings: AgentSettings) -> str:
+    return os.path.join(settings.state_dir, "auto_control.json")
+
+
+def is_paused(settings: AgentSettings) -> bool:
+    return is_auto_paused(control_file(settings))
+
+
 def run_loop(settings: AgentSettings, *, engine: AgentEngine = None, clock: Callable = _clock,
              sleep: Callable = time.sleep, max_loops: int = None) -> dict:
     if not settings.enabled:
         logger.warning("AGENT_ENABLED 未开启，AI 交易员不启动（设置 AGENT_ENABLED=1 后重启服务）")
         return {"status": "disabled"}
     assert_paper_mode()
-    from scheduler.auto_trader import AutoLoopLock
-    lock = AutoLoopLock(lock_file=os.path.join(settings.state_dir, "agent.lock"), stale_after=600).acquire()
+    lock = InstanceLock(os.path.join(settings.state_dir, "agent.lock"), stale_after=600).acquire()
     try:
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(0)))  # systemd stop 时走 finally 释放锁
     except ValueError:  # 非主线程（测试）无法注册信号
@@ -141,7 +150,8 @@ def run_loop(settings: AgentSettings, *, engine: AgentEngine = None, clock: Call
             lock.heartbeat()
             try:
                 if in_session(now):
-                    tick(engine, now)
+                    if not is_paused(settings):   # 暂停期间不巡检也不调用模型，收盘快照与复盘照常
+                        tick(engine, now)
                 else:
                     after_close(engine, now)
             except Exception:  # noqa: BLE001 - 巡检异常只记录，下一轮继续

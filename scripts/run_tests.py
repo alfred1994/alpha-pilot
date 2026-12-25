@@ -1,10 +1,7 @@
 """Discover and run offline regression scripts in separate Python processes."""
 import argparse
-import atexit
 import ipaddress
 import os
-import shutil
-import tempfile
 from pathlib import Path
 import runpy
 import subprocess
@@ -13,14 +10,10 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
-MANUAL_TESTS = {
-    "test_low_position.py": "live market stock selection",
-    "test_phase1.py": "optional live Longport integration",
-}
 
 
 def discover_tests(directory):
-    return sorted(path for path in directory.glob("test_*.py") if path.name not in MANUAL_TESTS)
+    return sorted(directory.glob("test_*.py"))
 
 
 def run_one(path):
@@ -76,25 +69,15 @@ def main():
         parser.error("--timeout must be positive")
     os.environ.update(BROKER_MODE="paper", ALPHAPILOT_ENV="testing",
                       HITHINK_ENABLED="0", ALPHAPILOT_OFFLINE_TEST="1",
-                      RESEARCH_EVIDENCE_ENABLED="0",
                       # 用例按自己的假时钟构造成交，账户层的交易时段闸门对它们
-                      # 只是噪声；闸门本身由 test_architecture_risk_data 单独覆盖。
+                      # 只是噪声；闸门本身由 test_paper_account 单独覆盖。
                       ALPHAPILOT_ALLOW_OFFSESSION_TRADE="1",
                       PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
-    # 回归用例一律不得写入生产风控/信号状态文件：曾出现测试把临时账户的
-    # INITIAL_CAPITAL 当作当日净值写进 data/circuit_breaker.json，把最大回撤
-    # 伪造成 -15% 并使熔断阈值失效。隔离目录在本次运行结束后自动清理。
-    state_dir = tempfile.mkdtemp(prefix="alphapilot-test-state-")
-    os.environ["ALPHAPILOT_RISK_STATE_DIR"] = state_dir
-    os.environ["RESEARCH_EVIDENCE_DB"] = str(Path(state_dir) / "research_evidence.db")
-    atexit.register(shutil.rmtree, state_dir, True)
     if args.run_one:
         return run_one(args.run_one)
     tests = discover_tests(ROOT / "tests")
     if not tests:
         parser.error("no regression scripts found")
-    for name, reason in MANUAL_TESTS.items():
-        print(f"MANUAL {name}: {reason}")
     if args.list:
         for path in tests:
             print(path.relative_to(ROOT).as_posix())

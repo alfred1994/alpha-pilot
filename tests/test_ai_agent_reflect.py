@@ -238,7 +238,6 @@ class ReflectionFlowTests(ReflectBase):
         for section in ("【账户表现】", "【今日决策】", "【今日订单与护栏反馈】", "【持仓（账户当前状态）】", "【新成熟的事后评估", "【现有经验手册"):
             self.assertIn(section, prompt)
         self.assertIn("600002 2026-12-14买入后5日", prompt)        # 新成熟的评估进了输入
-        self.assertIn("规则账户", prompt)
         row = engine.store.reflection("2026-12-21")
         self.assertEqual((row["status"], row["attempts"], row["prompt_tokens"], row["completion_tokens"]), ("done", 1, 100, 20))
         self.assertIn("追高买入600001", row["summary"])

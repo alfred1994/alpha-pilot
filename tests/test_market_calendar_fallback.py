@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import data.history as history_module
+import data.baostock_client as history_module
 import scheduler.market_calendar as mc
 
 

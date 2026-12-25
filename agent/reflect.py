@@ -84,7 +84,7 @@ def _performance(store, account, trade_date: str) -> str:
     if not today:
         return "（今日收盘快照缺失，无法对比）"
     lines = []
-    for label, key in (("AI 账户", "total_assets"), ("规则账户", "rule_total_assets"), ("沪深300", "hs300_close")):
+    for label, key in (("AI 账户", "total_assets"), ("沪深300", "hs300_close")):
         day = _pct(today.get(key), prev.get(key) if prev else None)
         cum = _pct(today.get(key), first.get(key) if first else None)
         lines.append(f"{label}: 今日{_fmt(day)} | 自首个快照日({first['date'] if first else '-'})累计{_fmt(cum)}")

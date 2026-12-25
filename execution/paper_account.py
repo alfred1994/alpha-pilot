@@ -1,7 +1,5 @@
 """
-模拟盘账户模块
-JSON持久化存储，支持买入/卖出/查持仓/查净值
-数据保存到 data/paper_account.json，并同步账户状态到 SQLite
+模拟盘账户：买入/卖出/查持仓/查净值。SQLite 是唯一事实来源，JSON 只作备份。
 """
 import json
 import os
@@ -10,20 +8,13 @@ import threading
 import math
 import tempfile
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 from config import (
     INITIAL_CAPITAL,
-    MAX_POSITIONS,
     MAX_SINGLE_PCT,
-    STOP_LOSS,
-    TAKE_PROFIT,
-    TRAILING_STOP,
-    PAPER_ACCOUNT_FILE,
     COMMISSION_RATE,
     STAMP_TAX_RATE,
     MIN_TRADE_UNIT,
-    USE_ATR_STOP,
-    ATR_MULTIPLIER,
     PAPER_SLIPPAGE_RATE,
 )
 from data.quote_validation import validate_quote
@@ -56,8 +47,10 @@ class PaperAccount:
     # 【Phase1-Task5】添加线程锁，防止并发读写JSON文件导致数据损坏
     _lock = threading.RLock()  # 可重入锁：sell()内调用_save()需要嵌套加锁
 
-    def __init__(self, filepath: str = None, db_path: str = None, read_only: bool = False):
-        self.filepath = filepath or PAPER_ACCOUNT_FILE
+    max_positions = 5
+
+    def __init__(self, filepath: str, db_path: str, read_only: bool = False):
+        self.filepath = filepath
         self.db_path = db_path
         self.read_only = read_only
         self._version = None
@@ -297,18 +290,8 @@ class PaperAccount:
             return float(price)
         return float(price) * (1 + PAPER_SLIPPAGE_RATE if side == "BUY" else 1 - PAPER_SLIPPAGE_RATE)
 
-    def _risk_state_path(self, filename: str) -> str:
-        from config import DATA_DIR
-        override = os.environ.get("ALPHAPILOT_RISK_STATE_DIR")
-        directory = override or os.path.dirname(os.path.abspath(self.filepath))
-        if not override and os.path.abspath(directory) == os.path.abspath(DATA_DIR):
-            directory = DATA_DIR
-        return os.path.join(directory, filename)
-
     def _check_execution_gate(self, side: str, trade_date: str = None) -> bool:
         from scheduler.control import get_auto_control_state
-        from risk.drawdown import DrawdownController
-        from risk.system_risk import SystemRiskController
 
         # 成交必须落在真实交易时段内。生产账户曾在 2026-06-25 凌晨 05:12 被写入
         # 7 笔"成交"（2 分钟内往返 +81%~+117%，A 股当时尚未开盘），凭空抬高净值
@@ -326,25 +309,9 @@ class PaperAccount:
                 logger.warning("非交易时段(%s)，拒绝%s: %s", market_status, side, trade_date)
                 return False
 
-        control = get_auto_control_state(self._risk_state_path("auto_control.json"))
+        control = get_auto_control_state(os.path.join(os.path.dirname(os.path.abspath(self.filepath)), "auto_control.json"))
         if control.get("paused"):
             logger.warning("交易暂停: %s", control.get("reason", ""))
-            return False
-        try:
-            drawdown = DrawdownController(state_file=self._risk_state_path("circuit_breaker.json"))
-            check = drawdown.is_trading_allowed(today=trade_date)
-            if not check["allowed"]:
-                logger.warning("回撤熔断: %s", check["reason"])
-                return False
-            system = SystemRiskController(state_file=self._risk_state_path("system_risk.json"))
-            if system.state.system_halted:
-                logger.warning("系统急停: %s", system.state.halt_reason)
-                return False
-            if side == "BUY" and not system.is_new_buy_allowed(today=trade_date)["allowed"]:
-                logger.warning("系统风控禁止开新仓")
-                return False
-        except Exception as exc:
-            logger.error("风控状态不可读取，拒绝交易: %s", exc)
             return False
         return True
 
@@ -377,7 +344,7 @@ class PaperAccount:
         return len(self.positions)
 
     def can_buy(self) -> bool:
-        return self.position_count < MAX_POSITIONS
+        return self.position_count < self.max_positions
 
     def has_position(self, code: str) -> bool:
         return code in self.positions
@@ -512,7 +479,7 @@ class PaperAccount:
                 return None
 
             if not self.can_buy():
-                logger.warning(f"持仓已满({MAX_POSITIONS}只), 无法买入")
+                logger.warning(f"持仓已满({self.max_positions}只), 无法买入")
                 return None
 
             if shares is None and amount is None:
@@ -731,20 +698,6 @@ class PaperAccount:
             )
             return trade
 
-    def update_highest_price(self, code: str, price: float):
-        """更新持仓最高价（用于移动止损）"""
-        with self._lock:
-            if self.read_only:
-                raise RuntimeError("只读账户不可更新持仓")
-            if code in self.positions and price > self.positions[code]["highest_price"]:
-                before = self.positions[code]["highest_price"]
-                self.positions[code]["highest_price"] = price
-                try:
-                    self._save()
-                except Exception:
-                    self.positions[code]["highest_price"] = before
-                    raise
-
     def update_price(self, code: str, price: float):
         """更新持仓最新价（收盘快照写回，供每日净值/市值按真实价记账）。
 
@@ -766,171 +719,3 @@ class PaperAccount:
                 except Exception:
                     self.positions[code] = before
                     raise
-
-    def evaluate_stop_conditions(
-        self,
-        prices: Dict[str, float],
-        atr_map: Dict[str, float] = None,
-        market_context: Dict[str, dict] = None,
-    ) -> List[dict]:
-        """纯止损评估：不更新持仓、不成交、不写入审计记录。
-
-        ``market_context`` 为可选的 ``{code: {cb_price,
-        stock_change_pct, premium_rate}}``。可转债缺少正股或溢价字段时，
-        只按当前价格执行严格止损；明确传入的 ``0`` 保留为有效行情值。
-        """
-        from risk.stop_loss import StopLossManager
-        from strategy.cb_t0_strategy import is_cb_code, should_sell as cb_should_sell
-
-        slm = StopLossManager(
-            atr_multiplier=ATR_MULTIPLIER,
-            use_atr=USE_ATR_STOP,
-        )
-        context_by_code = market_context or {}
-        triggered = []
-        for code, pos in list(self.positions.items()):
-            if code not in prices:
-                continue
-            try:
-                current = float(prices[code])
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(current) or current <= 0:
-                continue
-
-            if is_cb_code(code) or pos.get("allow_t0") or pos.get("trade_unit") == 10:
-                # 实时转债价格优先于可转债列表中的采样价格；仅补足正股和溢价。
-                cb_data = dict(context_by_code.get(code) or {})
-                cb_data["cb_price"] = current
-                cb_exit = cb_should_sell(code, cb_data, pos["buy_price"])
-                if cb_exit.get("sell"):
-                    triggered.append({
-                        "code": code,
-                        "name": pos.get("name", code),
-                        "price": current,
-                        "shares": pos.get("shares", 0),
-                        "reason": cb_exit.get("reason", "可转债止损触发"),
-                        "type": "stop_loss",
-                    })
-                continue
-
-            atr = pos.get("atr_at_buy", 0)
-            if not atr and atr_map:
-                atr = atr_map.get(code, 0)
-            signal = slm.check_stop(
-                code=code,
-                name=pos.get("name", code),
-                buy_price=pos["buy_price"],
-                current_price=current,
-                highest_price=pos.get("highest_price", pos["buy_price"]),
-                atr=atr if atr > 0 else None,
-            )
-            if signal:
-                triggered.append({
-                    "code": code,
-                    "name": pos.get("name", code),
-                    "price": current,
-                    "shares": pos.get("shares", 0),
-                    "reason": signal.reason,
-                    "type": "stop_loss",
-                })
-        return triggered
-
-    def check_stop_conditions(
-        self,
-        prices: Dict[str, float],
-        atr_map: Dict[str, float] = None,
-        trade_date: str = None,
-        market_context: Dict[str, dict] = None,
-        quotes: Dict[str, object] = None,
-        execution_context: str = "paper",
-    ) -> List[dict]:
-        """检查并执行止损止盈；行情上下文契约见 evaluate_stop_conditions。"""
-        for code in list(self.positions):
-            if code not in prices:
-                continue
-            try:
-                current = float(prices[code])
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(current) and current > 0:
-                self.update_highest_price(code, current)
-
-        triggered = []
-        for signal in self.evaluate_stop_conditions(
-            prices, atr_map=atr_map, market_context=market_context,
-        ):
-            trade = self.sell(
-                signal["code"], signal["price"], reason=signal["reason"],
-                shares=signal.get("shares"), trade_date=trade_date,
-                quote=(quotes or {}).get(signal["code"]),
-                execution_context=execution_context,
-            )
-            if trade:
-                triggered.append(trade)
-            else:
-                logger.warning(
-                    "止损未成交，需下次巡检重试: %s (T+1/停牌/跌停/报价异常/状态冲突)",
-                    signal["code"],
-                )
-        return triggered
-
-    def reset(self):
-        """重置账户（慎用）"""
-        if os.path.exists(self.filepath):
-            os.remove(self.filepath)
-        self._init_new()
-        logger.info("账户已重置")
-
-    # ── 展示 ──────────────────────────────────────────────────────
-
-    def format_status(self, prices: Dict[str, float] = None) -> str:
-        """格式化账户状态"""
-        pnl = self.pnl_summary(prices)
-        lines = [
-            "=" * 55,
-            "模拟盘账户",
-            "=" * 55,
-            f"初始资金:   {pnl['initial_capital']:>14,.0f}",
-            f"可用现金:   {pnl['cash']:>14,.0f}",
-            f"持仓市值:   {pnl['market_value']:>14,.0f}",
-            f"总资产:     {pnl['total_assets']:>14,.0f}",
-            f"总盈亏:     {pnl['pnl']:>+14,.0f} ({pnl['pnl_pct']:+.2%})",
-            f"持仓数:     {pnl['positions']}/{MAX_POSITIONS}",
-            "-" * 55,
-        ]
-
-        if self.positions:
-            lines.append(f"{'代码':<8} {'名称':<8} {'股数':>6} {'成本价':>8} {'最高价':>8}")
-            lines.append("-" * 55)
-            for code, pos in self.positions.items():
-                lines.append(
-                    f"{pos['code']:<8} {pos['name']:<8} {pos['shares']:>6} "
-                    f"{pos['buy_price']:>8.2f} {pos['highest_price']:>8.2f}"
-                )
-        else:
-            lines.append("空仓")
-
-        lines.append("=" * 55)
-        return "\n".join(lines)
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
-
-    account = PaperAccount()
-    print(account.format_status())
-
-    # 测试买入
-    trade = account.buy("600519", "贵州茅台", 1800.0, amount=200000)
-    if trade:
-        print(f"\n买入成功: {trade}")
-
-    print(account.format_status())
-
-    # 测试卖出
-    trade = account.sell("600519", 1850.0, reason="信号卖出")
-    if trade:
-        print(f"\n卖出成功: {trade}")
-
-    print(account.format_status())

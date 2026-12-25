@@ -66,7 +66,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
 
     def test_public_dashboard_control_stays_unmounted(self):
-        self.assertEqual(self.client.post("/api/control/pause", json={}).status_code, 404)
+        self.assertIn(self.client.post("/api/control/pause", json={}).status_code, (404, 405))
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertEqual(self.client.get("/workspace/").status_code, 200)
         self.assertIn("script-src 'self'", self.client.get("/workspace/").headers["content-security-policy"])
@@ -88,7 +88,7 @@ class WorkspaceApiTests(unittest.TestCase):
             server = importlib.reload(self.server)
             with TestClient(server.app, base_url="https://testserver") as client:
                 self.assertEqual(client.get("/api/workspace/overview").status_code, 503)
-                self.assertEqual(client.post("/api/control/pause", json={}).status_code, 404)
+                self.assertIn(client.post("/api/control/pause", json={}).status_code, (404, 405))
                 self.assertEqual(client.get("/").status_code, 200)
 
 

@@ -61,6 +61,7 @@ data/vibe/
 data/laya/
 data/round_archives/
 data/market_dumps/
+data/backups/
 
 # AI 自主交易员（竞技场）账户 JSON 备份、风控状态与单实例锁
 data/ai_agent_state/

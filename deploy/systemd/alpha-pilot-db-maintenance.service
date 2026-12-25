@@ -1,0 +1,11 @@
+[Unit]
+Description=AlphaPilot 数据库完整性检查与备份
+After=network-online.target
+
+[Service]
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/env bash @PROJECT_DIR@/deploy/run.sh main.py --db-maintenance
+Type=oneshot
+TimeoutStartSec=900
+Nice=10
+IOWeight=50

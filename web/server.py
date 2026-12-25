@@ -7,14 +7,14 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 
-from web.public_safety import is_control_api_enabled, is_production
+from web.public_safety import is_production
 
 is_prod = is_production()
 workspace_enabled = os.environ.get("ALPHAPILOT_WORKSPACE_ENABLED", "0" if is_prod else "1").lower() in {"1", "true", "yes"}
 
 app = FastAPI(
     title="AlphaPilot Web API",
-    description="AI 交易员自愈协同仪表盘后端 API",
+    description="AI 交易员只读看板 API",
     docs_url=None if is_prod else "/docs",
     redoc_url=None if is_prod else "/redoc",
     openapi_url=None if is_prod else "/openapi.json"
@@ -52,8 +52,6 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.url.path.startswith("/api/workspace") and not workspace_enabled:
             return JSONResponse(status_code=503, content={"detail": "用户工作台尚未开放。"}, headers={"Cache-Control": "no-store"})
-        if is_prod and not is_control_api_enabled() and request.url.path.startswith("/api/control"):
-            return JSONResponse(status_code=404, content={"detail": "Not Found"})
         response = await call_next(request)
         if request.url.path.startswith("/api/workspace"):
             response.headers["Cache-Control"] = "no-store"
@@ -81,11 +79,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(SecurityHeadersMiddleware)
 
 # 动态加载子路由
-from web.routers import status, database, research, returns, lottery
-app.include_router(status.router, prefix="/api", tags=["Status"])
-app.include_router(database.router, prefix="/api", tags=["Database"])
-app.include_router(research.router, prefix="/api", tags=["Research"])
-app.include_router(returns.router, prefix="/api", tags=["Returns"])
+from web.routers import agent, lottery
+app.include_router(agent.router, prefix="/api", tags=["Agent"])
 app.include_router(lottery.router, prefix="/api", tags=["Lottery"])
 
 if workspace_enabled:
@@ -113,10 +108,6 @@ if workspace_enabled:
     @app.exception_handler(sqlite3.Error)
     async def storage_error(request, error):
         return JSONResponse(status_code=503, content={"detail": "数据服务暂不可用，请稍后重试。"}, headers={"Cache-Control": "no-store"})
-
-if not is_prod or is_control_api_enabled():
-    from web.routers import control
-    app.include_router(control.router, prefix="/api", tags=["Control"])
 
 # 挂载静态文件目录
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
