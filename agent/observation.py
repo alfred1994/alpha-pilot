@@ -6,7 +6,9 @@ build() 产出可 JSON 化的 data（写入决策日志、供 Phase 2 复盘回�
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+import pandas as pd
 
 from agent.guardrails import is_delisting
 from agent.settings import AgentSettings
@@ -59,6 +61,16 @@ def _industry_moves(rows: Dict[str, dict]) -> List[dict]:
             groups.setdefault(r["industry"], []).append(r["chg_pct"])
     return sorted(({"industry": k, "chg_pct": _r(sum(v) / len(v)), "count": len(v)} for k, v in groups.items() if len(v) >= INDUSTRY_MIN),
                   key=lambda x: -x["chg_pct"])
+
+
+def _portfolio_vol(holdings: List[dict], hist: Dict[str, dict]) -> Optional[float]:
+    """按当前权重合并近 20 日实际走势得到账户日波动(%)，含股票间联动；任何一只缺历史就不给数，避免低估。"""
+    if not holdings:
+        return 0.0
+    series = [(h["weight_pct"], (hist.get(h["code"]) or {}).get("daily")) for h in holdings]
+    if any(daily is None for _, daily in series):
+        return None
+    return float(pd.concat([daily * weight for weight, daily in series], axis=1).fillna(0.0).sum(axis=1).std())
 
 
 def build(settings: AgentSettings, market, account, store, *, now, trigger: str, session: str,
@@ -144,6 +156,8 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
             "plan": {k: plan.get(k) for k in ("stop_loss", "take_profit", "thesis", "invalidation", "horizon_days", "confidence")} if plan else None,
         })
 
+    account_block["est_vol_pct"] = _r(_portfolio_vol(holdings, hist))
+
     last = store.last_decision()
     recent = []
     for d in store.recent_decisions(settings.recent_decisions):
@@ -177,6 +191,7 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
                    "hs300_trend": hs300_trend,
                    "breadth": _breadth([quotes[c] for c in universe if c in quotes]),
                    "industry_moves": _industry_moves(rows)},
+        "swap_required": len(holdings) >= settings.max_positions and any(h["sellable"] for h in holdings),
         "candidates": [], "screen": {},   # 由 engine 执行模型的筛选条件后填入
         "recent": recent, "exit_events": exit_events, "feedback": feedback, "playbook": playbook, "reflection": reflection,
         "limits": {"max_weight": settings.max_weight, "max_exposure": settings.max_exposure, "max_industry": settings.max_industry,
@@ -209,6 +224,7 @@ def render(data: dict) -> str:
 当日买入额≤{lim['max_turnover']:.0%}总资产；当日亏损≥{lim['daily_loss_halt']:.0%}禁止新买(可卖出)；距峰值回撤≥{lim['drawdown_cut']:.0%}后总仓位上限降为{lim['drawdown_exposure']:.0%}。""")
     lines.append(f"""【账户】总资产{a['total_assets']:,.0f} 现金{a['cash']:,.0f} 持仓市值{a['market_value']:,.0f} 仓位{a['exposure']:.1%}
 今日{a['today_pnl_pct']:+.2f}% | 自起始({a['initial_cash']:,.0f})累计{a['since_start_pct']:+.2f}% | 同期沪深300 {('%+.2f%%' % a['hs300_since_start_pct']) if a['hs300_since_start_pct'] is not None else '未知'} | 超额{('%+.2f%%' % a['excess_vs_hs300_pct']) if a['excess_vs_hs300_pct'] is not None else '未知'} | 距峰值回撤{a['drawdown_from_peak_pct']:.2f}%
+账户日波动估算{('%.2f%%' % a['est_vol_pct']) if a['est_vol_pct'] is not None else '未知(有持仓缺历史)'}（按当前持仓权重合并近20日实际走势；参考区间1.5%～2%）
 今日已开仓{a['buys_today']}次，买入额占比{a['buy_turnover_today_pct']:.1f}%；剩余可开仓{max(0, lim['max_buys_per_day'] - a['buys_today'])}次，剩余买入额度{max(0.0, lim['max_turnover'] * 100 - a['buy_turnover_today_pct']):.1f}%。
 本轮之后今日还有{a['slots_left']}个定时决策时段共用这些额度；当日买入当日不能卖，不必急于用完。""")
     lines.append("【持仓】" + ("空仓" if not data["holdings"] else ""))
@@ -230,6 +246,10 @@ def render(data: dict) -> str:
         lines.append(f"{h['code']} {h['name']} {h['shares']}股(可卖{h['sellable']}，{h['t1']}) 成本{h['cost']} 现价{h['price']} "
                      f"浮盈{h['unrealized_pct']:+.2f}% 占比{h['weight_pct']}% 持有{h['hold_days']}日 今日{h['chg_pct']}% 高{h['high']}/低{h['low']} "
                      f"{h['limit']} 行业:{h['industry'] or '未知'}{extra_line}\n    {plan_txt}")
+    if data["swap_required"]:
+        cost = 2 * (lim["commission_rate"] + lim["slippage_rate"]) + lim["stamp_tax_rate"]
+        lines.append(f"【满仓比较】持仓已满{lim['max_positions']}只。本轮决策必须从可卖的持仓里挑出最弱的一只，和你看到的最强新候选比一次，结论写进 swap_check；"
+                     f"换一次来回成本约{cost:.2%}，优势明显大于成本才换，要换就同时给出 sell 和 buy。")
     idx = "，".join(f"{({'hs300': '沪深300', 'sse': '上证', 'chinext': '创业板指'}[k])} {v['price']}({v['chg_pct']:+.2f}%)" for k, v in m["indices"].items())
     tr = m.get("hs300_trend") or {}
     trend_parts = [f"{lbl}{tr[k]:+.2f}%" for lbl, k in (("5日", "ret5"), ("20日", "ret20"), ("MA20偏离", "ma20_bias")) if tr.get(k) is not None]

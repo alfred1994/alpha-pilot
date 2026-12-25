@@ -14,6 +14,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+import pandas as pd
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent import llm as llm_mod
@@ -248,11 +250,11 @@ class GuardrailTests(unittest.TestCase):
 
     def test_daily_loss_halt_blocks_buys_not_sells(self):
         held = {"600002": {"shares": 1000, "sellable": 1000, "price": 10.0, "industry": ""}}
-        ctx = make_ctx(total_assets=96500.0, day_open_equity=100000.0, holdings=held)
+        ctx = make_ctx(total_assets=93500.0, day_open_equity=100000.0, holdings=held)
         result = evaluate([buy_action(), {"code": "600002", "action": "sell"}], ctx, self.limits)
         self.assertEqual([o.side for o in result.orders], ["sell"])
         self.assertIn("当日亏损", result.rejections[0].reason)
-        ok = evaluate([buy_action()], make_ctx(total_assets=97500.0), self.limits)
+        ok = evaluate([buy_action()], make_ctx(total_assets=94500.0), self.limits)
         self.assertEqual(len(ok.orders), 1)
 
     def test_drawdown_lowers_exposure_cap_instead_of_locking_out(self):
@@ -263,10 +265,10 @@ class GuardrailTests(unittest.TestCase):
 
     def test_churn_caps(self):
         self.assertIn("次数", self.only_reason(self.run_buy(make_ctx(buys_today=6))))
-        self.assertIn("换手", self.only_reason(self.run_buy(make_ctx(buy_amount_today=59000.0), weight=0.2)))
-        order = self.run_buy(make_ctx(buy_amount_today=50000.0), weight=0.2).orders[0]
+        self.assertIn("换手", self.only_reason(self.run_buy(make_ctx(buy_amount_today=99000.0), weight=0.2)))
+        order = self.run_buy(make_ctx(buy_amount_today=90000.0), weight=0.2).orders[0]
         self.assertLessEqual(order.shares * 10, 10000 + 1)
-        held = {f"60010{i}": {"shares": 100, "sellable": 100, "price": 10.0, "industry": ""} for i in range(10)}
+        held = {f"60010{i}": {"shares": 100, "sellable": 100, "price": 10.0, "industry": ""} for i in range(5)}
         self.assertIn("持仓数", self.only_reason(self.run_buy(make_ctx(holdings=held))))
 
     def test_duplicates_held_and_same_round_flip(self):
@@ -832,6 +834,29 @@ class ObservationTests(EngineTestBase):
                        "沪深300中期趋势(截至2026-12-18): 5日+1.50% 20日-2.30% MA20偏离-0.80%", f"- #{pid} 回踩企稳再买",
                        "60分位72.5", "MA20偏3.4%", "量比2.0", "换手3.5%", "流通市值88.0亿"):
             self.assertIn(needle, text)
+
+    def test_portfolio_volatility_counts_correlation_and_never_underestimates(self):
+        up_down, down_up = pd.Series([0.01, -0.01] * 10), pd.Series([-0.01, 0.01] * 10)
+        hist = {"a": {"daily": up_down}, "b": {"daily": up_down}, "c": {"daily": down_up}, "d": {}}
+        vol = lambda *codes: observation._portfolio_vol([{"code": c, "weight_pct": 50.0} for c in codes], hist)
+        self.assertAlmostEqual(vol("a", "b"), float(up_down.std()) * 100)
+        self.assertAlmostEqual(vol("a", "c"), 0.0)
+        self.assertIsNone(vol("a", "d"))
+        self.assertEqual(vol(), 0.0)
+
+    def test_full_book_must_compare_weakest_holding_with_a_challenger(self):
+        self.settings = settings_for(self.tmp.name, AGENT_MAX_POSITIONS="1")
+        engine = self.engine(self.decision([buy_action()]))
+        engine.run_round("scheduled", MON, decision_id="b1")
+        engine.run_round("scheduled", MON + timedelta(minutes=30), decision_id="b2")
+        self.assertNotIn("持仓已满1只", self.llm.calls[-1]["user"])                      # 全部 T+1 锁定，换不了
+        missing = engine.run_round("scheduled", TUE, decision_id="b3")
+        self.assertIn("【满仓比较】持仓已满1只", self.llm.calls[-1]["user"])
+        self.assertIn("持仓已满但没有给出换股比较 swap_check", missing["parse_dropped"])
+        swap = {"weakest": "600001", "challenger": "600003", "swap": True, "reason": "走势更稳"}
+        engine.llm = fake_llm(self.decision([{"code": "600001", "action": "sell"}, buy_action("600003")], swap_check=swap))
+        result = engine.run_round("scheduled", TUE + timedelta(minutes=30), decision_id="b4")
+        self.assertEqual((result["swap_check"], result["parse_dropped"], list(engine.account.positions)), (swap, [], ["600003"]))
 
     def test_holdings_show_own_plan_and_t1_state(self):
         engine = self.engine(self.decision([buy_action()]))

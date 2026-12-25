@@ -53,7 +53,6 @@ class AgentPaperAccount(PaperAccount):
     父类的同一事务。合并后按股数加权成本；加仓当日的新增股数记入 t1_lock，当日不可卖，原有股数不受影响。
     单票占比上限由护栏按加仓后占比强制。
     """
-    max_positions = 10
     _adding = None   # 加仓进行中：{"code", "old"（原持仓副本）}
 
     def can_buy(self) -> bool:
@@ -164,6 +163,8 @@ class AgentEngine:
                               latency_ms=latency_ms, prompt_tokens=usage.get("prompt_tokens"),
                               completion_tokens=usage.get("completion_tokens"))
         parsed, dropped = llm_mod.parse_decision(res.get("content"))
+        if parsed and obs.data["swap_required"] and not parsed["swap_check"]:
+            dropped.append("持仓已满但没有给出换股比较 swap_check")
         if parsed is None:
             error = res.get("error") or "; ".join(dropped)
             logger.warning("决策 %s 无有效输出，本轮不交易: %s", decision_id, error)
@@ -201,7 +202,7 @@ class AgentEngine:
             if not self.dry_run:
                 self._merge_plan(code, plan, decision_id, now)
         result = {
-            "market_view": parsed["market_view"], "plan": parsed["plan"], "parse_dropped": dropped,
+            "market_view": parsed["market_view"], "plan": parsed["plan"], "swap_check": parsed["swap_check"], "parse_dropped": dropped,
             "orders": [{"code": o.code, "side": o.side, "shares": o.shares, "notes": o.notes, "status": f} for o, f in zip(guard.orders, filled)],
             "rejections": [{"code": r.code, "side": r.side, "reason": r.reason} for r in guard.rejections],
             "plan_updates": list(guard.plan_updates), "alerts": guard.alerts,

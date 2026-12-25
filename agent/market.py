@@ -137,7 +137,7 @@ class MarketData:
         return self._universe or []
 
     def history(self, codes: List[str]) -> Dict[str, dict]:
-        """每只股票截至最近完成交易日的 ret5/ret20(%)、vol20(日波动%)、avg_amount20(元)。"""
+        """每只股票截至最近完成交易日的 ret5/ret20(%)、vol20(日波动%)、avg_amount20(元)，以及近 20 日日收益序列 daily。"""
         self._refresh_day()
         missing = [c for c in dict.fromkeys(codes) if c not in self._history]
         if missing:
@@ -183,6 +183,7 @@ class MarketData:
                 "ret5": float(last_px / series.iloc[-6] - 1) * 100,
                 "ret20": float(last_px / series.iloc[-21] - 1) * 100,
                 "vol20": float(daily.std()) * 100,
+                "daily": daily,
                 "pos60": float(pos60),
                 "ma20_bias": float(ma20_bias) if ma20_bias is not None else None,
                 "atr_pct": atr_pct,
