@@ -172,7 +172,7 @@ class AgentEngine:
                     "raw_response": res.get("content")}
 
         codes = list(dict.fromkeys(list(account.positions) + [a["code"] for a in parsed["actions"]]))
-        quotes = self.market.quotes(codes, now=now)          # 模型思考期间行情会变，执行前重取
+        quotes = self.market.quotes(codes)          # 模型思考期间行情会变，执行前重取
         hist = {**obs.hist, **self.market.history([c for c in codes if c not in obs.hist])}
         industries = {**obs.industries, **self.market.industries([c for c in codes if c not in obs.industries])}
         prices = {c: quotes[c]["price"] for c in account.positions if c in quotes}
@@ -268,7 +268,7 @@ class AgentEngine:
         if not held:
             return []
         today = now.strftime("%Y-%m-%d")
-        quotes = quotes if quotes is not None else self.market.quotes(held, now=now)
+        quotes = quotes if quotes is not None else self.market.quotes(held)
         executed = []
         for code in held:
             plan, q = plans[code], quotes.get(code)
@@ -312,14 +312,14 @@ class AgentEngine:
     def close_snapshot(self, now) -> dict:
         account, store = self.account, self.store
         date = now.strftime("%Y-%m-%d")
-        quotes = self.market.quotes(list(account.positions), now=now)
+        quotes = self.market.quotes(list(account.positions))
         prices = {c: quotes[c]["price"] for c in account.positions if c in quotes}
         for code, price in prices.items():
             account.update_price(code, price)
         equity, mv = account.total_assets(prices), account.market_value(prices)
         snap = {"total_assets": equity, "cash": account.cash, "exposure": mv / equity if equity else 0,
                 "position_count": len(account.positions),
-                "hs300_close": (self.market.index_quotes(now=now).get("hs300") or {}).get("price"),
+                "hs300_close": (self.market.index_quotes().get("hs300") or {}).get("price"),
                 "rule_total_assets": self.market.rule_total_assets(date), "created_at": _stamp(now)}
         store.upsert_snapshot(date, **snap)
         return {"date": date, **snap}

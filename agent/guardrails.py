@@ -133,9 +133,10 @@ def evaluate(actions: List[dict], ctx: GuardCtx, limits: AgentSettings) -> Guard
             plan = plan_of(action, price, notes)
             if plan["stop_loss_price"] or plan["take_profit_price"] or plan["invalidation"] or plan["thesis"]:
                 result.plan_updates[code] = plan
-    halt = _buy_halt(ctx, limits, result)
+    halt = _buy_halt(ctx, limits)
+    exposure = _exposure_cap(ctx, limits, result)
     for action in buys:
-        _buy(action, ctx, limits, result, budget, sold_codes, halt)
+        _buy(action, ctx, limits, result, budget, sold_codes, halt, exposure)
     return result
 
 
@@ -199,22 +200,26 @@ def _sell(action: dict, ctx: GuardCtx, result: GuardResult, budget: dict, sold_c
     result.orders.append(Order(code, info.get("name") or code, "sell", shares, price, notes, action, {}))
 
 
-def _buy_halt(ctx: GuardCtx, limits: AgentSettings, result: GuardResult):
+def _buy_halt(ctx: GuardCtx, limits: AgentSettings):
     """账户级新买入闸门；触发则所有买入被拒（卖出不受影响）。"""
     if ctx.day_open_equity > 0 and ctx.total_assets / ctx.day_open_equity - 1 <= -limits.daily_loss_halt:
         return (f"当日亏损{ctx.total_assets / ctx.day_open_equity - 1:+.2%}已触及熔断线"
                 f"-{limits.daily_loss_halt:.0%}，今日禁止新买入（可卖出）")
-    if ctx.peak_equity > 0:
-        drawdown = 1 - ctx.total_assets / ctx.peak_equity
-        if drawdown >= limits.drawdown_pause:
-            result.alerts.append({"kind": "drawdown_pause", "drawdown": round(drawdown, 4),
-                                  "peak": ctx.peak_equity, "equity": ctx.total_assets})
-            return f"账户距峰值回撤{drawdown:.1%}≥{limits.drawdown_pause:.0%}，暂停新买入（可卖出）"
     return None
 
 
+def _exposure_cap(ctx: GuardCtx, limits: AgentSettings, result: GuardResult):
+    """深度回撤时降低总仓位上限。不能改成禁止买入：峰值不会自己回落，清仓后账户将永远买不回来。"""
+    drawdown = 1 - ctx.total_assets / ctx.peak_equity if ctx.peak_equity > 0 else 0.0
+    if drawdown < limits.drawdown_cut:
+        return limits.max_exposure, f"总仓位上限{limits.max_exposure:.0%}"
+    result.alerts.append({"kind": "drawdown_cut", "drawdown": round(drawdown, 4), "peak": ctx.peak_equity, "equity": ctx.total_assets})
+    cap = min(limits.max_exposure, limits.drawdown_exposure)
+    return cap, f"账户距峰值回撤{drawdown:.1%}，总仓位上限降为{cap:.0%}"
+
+
 def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult, budget: dict,
-         sold_codes: set, halt):
+         sold_codes: set, halt, exposure):
     code = action["code"]
 
     def reject(reason: str):
@@ -268,7 +273,7 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
     industry = info.get("industry")
     if industry:
         clip(limits.max_industry * total - budget["industry"].get(industry, 0.0), f"行业[{industry}]上限{limits.max_industry:.0%}")
-    clip(limits.max_exposure * total - budget["market_value"], f"总仓位上限{limits.max_exposure:.0%}")
+    clip(exposure[0] * total - budget["market_value"], exposure[1])
     clip(limits.max_turnover * total - budget["buy_amount"], f"当日买入换手上限{limits.max_turnover:.0%}")
     clip(budget["cash"] / _round_trip_cost_factor(fees) - fees.min_commission, "可用现金")
 
@@ -276,8 +281,9 @@ def _buy(action: dict, ctx: GuardCtx, limits: AgentSettings, result: GuardResult
     shares = int(value / unit_price / LOT) * LOT
     order_value = shares * unit_price
     if shares < LOT or order_value < limits.min_order_value:
-        detail = "；".join(notes) if notes else f"目标金额{value:,.0f}"
-        return reject(f"可下单金额{order_value:,.0f}低于最小下单额{limits.min_order_value:,.0f}（{detail}）")
+        detail = "；".join(notes) if notes else f"目标金额{value:,.0f}元"
+        return reject(f"{detail}，按100股取整后为{shares}股={order_value:,.0f}元，低于最小下单额{limits.min_order_value:,.0f}元"
+                      f"（1手={unit_price * LOT:,.0f}元，可用现金{budget['cash']:,.0f}元）")
 
     plan = plan_of(action, price, notes)
     commission = max(order_value * fees.commission_rate, fees.min_commission)

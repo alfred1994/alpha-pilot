@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from typing import Dict, List, Optional, Tuple
 
@@ -45,64 +46,56 @@ class MarketData:
 
     # ── 行情 ────────────────────────────────────────────────────────
     def _fetch_rows(self, symbols: List[str]) -> List[dict]:
-        """新浪快照优先，腾讯回退；统一成 dict。KT 行带 data_valid，腾讯行靠 validate_quote 判断。"""
+        """腾讯分批并发拉取（自带换手率/流通市值/量比），缺的再用新浪快照补；统一成 dict。"""
         if not symbols:
             return []
         rows = []
         try:
+            from data.realtime import get_realtime
+            batches = [symbols[i:i + 80] for i in range(0, len(symbols), 80)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for q in (q for part in pool.map(get_realtime, batches) for q in part):
+                    rows.append({"code": q.code, "name": q.name, "price": _f(q.price), "close_prev": _f(q.close_prev),
+                                 "open": _f(q.open), "high": _f(q.high), "low": _f(q.low), "volume": _f(q.volume),
+                                 "amount": (_f(q.amount) or 0) * 10000, "timestamp": q.timestamp, "symbol": "", "sec_type": "",
+                                 "turnover": _f(q.turnover), "float_mv_yi": _f(q.float_cap) or None, "vol_ratio": _f(q.volume_ratio) or None})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("腾讯行情失败，改用新浪: %s", type(exc).__name__)
+        got = {r["code"] for r in rows}
+        missing = [s for s in symbols if str(s)[-6:] not in got]
+        if not missing:
+            return rows
+        try:
             from data.kt_realtime import get_kt_client
-            frame = get_kt_client().get_realtime_tick(symbols)
-            for r in frame.to_dict(orient="records"):
+            for r in get_kt_client().get_realtime_tick(missing).to_dict(orient="records"):
                 rows.append({"code": str(r["code"]), "name": str(r.get("name") or ""), "price": _f(r.get("price")),
                              "close_prev": _f(r.get("pre_close")), "open": _f(r.get("open")), "high": _f(r.get("high")),
                              "low": _f(r.get("low")), "volume": _f(r.get("volume_hand")), "amount": _f(r.get("amount_yuan")),
                              "timestamp": str(r.get("time") or ""), "symbol": str(r.get("symbol") or ""),
                              "sec_type": str(r.get("sec_type") or "")})
         except Exception as exc:  # noqa: BLE001
-            logger.warning("KT 行情失败，回退腾讯: %s", type(exc).__name__)
-        got = set()
-        for r in rows:
-            if r.get("code"):
-                got.add(str(r["code"]))
-            if r.get("symbol"):
-                got.add(str(r["symbol"]).lower())
-        missing = [s for s in symbols if str(s).lower() not in got] if rows else list(symbols)
-        if not missing:
-            return rows
-        try:
-            from data.realtime import get_realtime
-            fetched = (get_realtime(missing) if len(missing) <= 80
-                       else [q for i in range(0, len(missing), 80) for q in get_realtime(missing[i:i + 80])])
-            for q in fetched:
-                rows.append({"code": q.code, "name": q.name, "price": _f(q.price), "close_prev": _f(q.close_prev),
-                             "open": _f(q.open), "high": _f(q.high), "low": _f(q.low), "volume": _f(q.volume),
-                             "amount": (_f(q.amount) or 0) * 10000, "timestamp": q.timestamp, "symbol": "", "sec_type": ""})
-        except Exception as exc:  # noqa: BLE001
-            if len(missing) < len(symbols):
-                logger.warning("腾讯行情补拉失败(%d只): %s", len(missing), type(exc).__name__)
-            else:
-                logger.warning("腾讯行情失败: %s", type(exc).__name__)
+            logger.warning("新浪行情补拉失败(%d只): %s", len(missing), type(exc).__name__)
         return rows
 
-    def _finish(self, row: dict, now) -> dict:
+    def _finish(self, row: dict) -> dict:
         price, prev = row["price"], row["close_prev"]
         up, down = board_limits(row["code"], prev)
-        age = STALE_OK_SECONDS if self.allow_stale else 300
-        check = validate_quote(row, expected_code=row["code"], now=now, max_age_seconds=age)
+        # 时效一律按取到行情之后的当前时间判断：调用方的回合开始时间在模型思考后已经过时，会把最新报价误判成“来自未来”
+        check = validate_quote(row, expected_code=row["code"], max_age_seconds=STALE_OK_SECONDS if self.allow_stale else 300)
         row.update(up_limit=up, down_limit=down, quote_ok=bool(check.valid), quote_reason=check.reason or "",
                    change_pct=(price / prev - 1) * 100 if price and prev else None)
         return row
 
-    def quotes(self, codes: List[str], now=None) -> Dict[str, dict]:
+    def quotes(self, codes: List[str]) -> Dict[str, dict]:
         from data.adjusted_daily import ELIGIBLE_CODE
         codes = [c for c in dict.fromkeys(str(c) for c in codes) if re.match(ELIGIBLE_CODE, c)]
-        out = {}
+        wanted, out = set(codes), {}
         for row in self._fetch_rows(codes):
-            if row["price"] and row["code"] in codes:
-                out[row["code"]] = self._finish(row, now)
+            if row["price"] and row["code"] in wanted:
+                out[row["code"]] = self._finish(row)
         return out
 
-    def index_quotes(self, now=None) -> Dict[str, dict]:
+    def index_quotes(self) -> Dict[str, dict]:
         """沪深300 / 上证 / 创业板指：{name: {price, change_pct}}；失败的指数缺省。"""
         by_symbol = {}
         for row in self._fetch_rows(list(INDEX_SYMBOLS.values())):

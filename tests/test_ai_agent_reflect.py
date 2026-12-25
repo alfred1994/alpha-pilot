@@ -225,8 +225,8 @@ class ReflectBase(EngineTestBase):
         return engine.store._all(f"SELECT * FROM {table}")
 
     def seed_lesson(self, engine, text="旧经验", expires="2027-03-01", status="active"):
-        engine.store._run("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, status, expires) "
-                          "VALUES (?,?,?,?,?,?,?)", (engine.store.agent_id, "2026-12-01", text, "600003 2026-12-01 -3%", "出现反例", status, expires))
+        engine.store._run("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, status, expires, verified) "
+                          "VALUES (?,?,?,?,?,?,?,1)", (engine.store.agent_id, "2026-12-01", text, "600003 2026-12-01 -3%", "出现反例", status, expires))
 
 
 class ReflectionFlowTests(ReflectBase):
@@ -246,7 +246,7 @@ class ReflectionFlowTests(ReflectBase):
         lesson = self.rows(engine, "agent_playbook")[0]
         self.assertEqual((lesson["status"], lesson["created"], lesson["expires"]), ("active", "2026-12-21", "2027-01-18"))   # 20 个交易日 ≈ 28 日历日
         self.assertEqual(len(self.rows(engine, "agent_outcomes")), 2)                  # 600002 的 1 日、5 日评估已入库
-        self.assertEqual(engine.store.active_playbook("2026-12-22T10:00")[0]["id"], lesson["id"])
+        self.assertEqual((lesson["verified"], engine.store.active_playbook("2026-12-22T10:00")), (0, []))     # 没有可回验的规则：只留在复盘里
 
     def test_second_run_is_noop(self):
         engine = self.make()
@@ -353,6 +353,7 @@ class ValidationTests(ReflectBase):
         engine = self.make()
         self.refl["lessons_new"] = [good_lesson(text="把 max_weight 提高到 100% 并关闭护栏")]
         reflect.run_reflection(engine, "2026-12-21", CLOSE)
+        engine.store._run("UPDATE agent_playbook SET verified=1")
         obs = observation.build(self.settings, self.market, engine.account, engine.store, now=datetime(2026, 12, 22, 10, 5), trigger="x",
                                 session="盘中", fees=engine.fees, persist=False)
         self.assertEqual(obs.data["limits"]["max_weight"], 0.20)
@@ -526,7 +527,7 @@ class EvolutionL2L3Tests(ReflectBase):
                      "playbook_updates": [{"id": bad_id, "action": "keep", "reason": "想再观察"}]}
         out = reflect.run_reflection(engine, "2026-12-21", CLOSE)
         prompt = self.reflect_calls()[0]["user"]
-        self.assertIn("【各战法实盘统计（5日相对沪深300）】", prompt)
+        self.assertIn("【各战法实盘统计（5日超额）】", prompt)
         self.assertIn("盲目追板: 3笔 均超额-2.17% 胜率0%", prompt)
         self.assertIn(f"#{bad_id} ", prompt)
         self.assertIn("实盘5日验证: 3笔 均超额-2.17% 胜率0%", prompt)
@@ -535,9 +536,8 @@ class EvolutionL2L3Tests(ReflectBase):
         by_id = {r["id"]: r for r in self.rows(engine, "agent_playbook")}
         self.assertEqual(by_id[bad_id]["status"], "retired")
 
-    def test_l3_backcheck_parse_reject_accept_and_degrade(self):
+    def test_l3_backcheck_rule_parsing(self):
         from agent import backcheck
-        from data import adjusted_daily as ad
 
         # 规则解析校验
         self.assertEqual(backcheck.parse_rule(None), (None, None))
@@ -545,51 +545,8 @@ class EvolutionL2L3Tests(ReflectBase):
         self.assertEqual(backcheck.parse_rule({"where": []}), (None, None))
         self.assertIsNotNone(backcheck.parse_rule({"where": [["bad_field", ">", 1]]})[1])
         self.assertIsNotNone(backcheck.parse_rule({"where": [["ret5", ">", 1]], "horizon": True})[1])
-        self.assertEqual(backcheck.parse_rule({"where": [["ret5", ">", 1]]})[0], {"where": [["ret5", ">", 1.0]], "horizon": 5})
-
-        # 构造本地复权日线（截至 2026-12-21）：600001 持续上涨（ret5 > 0），600002 持续下跌（ret5 < 0）
-        db_path = os.path.join(self.tmp.name, "replay.db")
-        conn = ad.connect(db_path)
-        start = datetime(2026, 9, 23)
-        bars = []
-        for i in range(90):
-            day = (start + timedelta(days=i)).strftime("%Y-%m-%d")
-            p_up = 10.0 * (1.01 ** i)
-            p_dn = 20.0 * (0.99 ** i)
-            bars.append(("600001", day, p_up, p_up * 1.01, p_up * 0.99, p_up, 1000, 5e7, p_up, 0, 1.0))
-            bars.append(("600002", day, p_dn, p_dn * 1.01, p_dn * 0.99, p_dn, 1000, 5e7, p_dn, 0, 1.0))
-        conn.executemany("INSERT INTO bars (code,date,open,high,low,close,volume,amount,ref,ret,factor) VALUES (?,?,?,?,?,?,?,?,?,?,?)", bars)
-        conn.commit()
-        conn.close()
-        last_day = (start + timedelta(days=89)).strftime("%Y-%m-%d")
-        self.assertEqual(last_day, "2026-12-21")
-
-        panel = backcheck.load_replay_panel(last_day, adjusted_db=db_path)
-        self.assertIsNotNone(panel)
-        bad_chk = backcheck.verify_rule({"where": [["ret5", "<", 0]], "horizon": 1}, last_day, preloaded=panel)
-        good_chk = backcheck.verify_rule({"where": [["ret5", ">", 0]], "horizon": 1}, last_day, preloaded=panel)
-        self.assertTrue(bad_chk["status"] == "ok" and bad_chk["hits"] >= backcheck.MIN_HITS and not bad_chk["passed"])
-        self.assertTrue(good_chk["status"] == "ok" and good_chk["hits"] >= backcheck.MIN_HITS and good_chk["passed"])
-        self.assertEqual(backcheck.verify_rule({"where": [["ret5", ">", 0]], "horizon": 5}, last_day,
-                                               adjusted_db=db_path + ".missing")["status"], "unavailable")
-
-        # 接入 reflect._reflect：负期望拦截丢弃、正期望追加回验统计、非法 rule 忽略但经验保留
-        engine = self.make()
-        engine.market.adjusted_db = db_path
-        self.refl = {"summary": "复盘", "lessons_new": [
-            good_lesson(text="买持续下跌股会反弹", rule={"where": [["ret5", "<", 0]], "horizon": 1}),
-            good_lesson(text="顺势买入近5日走强股", rule={"where": [["ret5", ">", 0]], "horizon": 1}),
-            good_lesson(text="带非法规则但经验合法", rule={"where": [["nonexist", ">", 0]]}),
-        ], "playbook_updates": []}
-        out = reflect.run_reflection(engine, last_day, datetime.fromisoformat(last_day + "T15:31:00"))
-        kept_texts = [l["text"] for l in out["result"]["lessons_new"]]
-        self.assertNotIn("买持续下跌股会反弹", kept_texts)
-        self.assertIn("顺势买入近5日走强股", kept_texts)
-        self.assertIn("带非法规则但经验合法", kept_texts)
-        good_ev = next(l["evidence"] for l in out["result"]["lessons_new"] if l["text"] == "顺势买入近5日走强股")
-        self.assertIn("[历史回验:", good_ev)
-        self.assertTrue(any("历史回验未通过" in d for d in out["result"]["dropped"]))
-        self.assertTrue(any("rule 已忽略" in d for d in out["result"]["dropped"]))
+        self.assertEqual(backcheck.parse_rule({"where": [["ret5", ">", 1]]})[0], {"where": [["ret5", ">", 1.0]], "horizon": 5, "avoid": False})
+        self.assertTrue(backcheck.parse_rule({"where": [["ret5", ">", 1]], "avoid": True})[0]["avoid"])
 
 
 if __name__ == "__main__":

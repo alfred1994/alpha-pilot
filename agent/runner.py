@@ -81,8 +81,8 @@ def detect_trigger(now: datetime, settings: AgentSettings, ref: dict, quotes: di
 
 def save_trigger_ref(engine: AgentEngine, now: datetime):
     from agent.observation import limit_state
-    quotes = engine.market.quotes(list(engine.account.positions), now=now)
-    hs = (engine.market.index_quotes(now=now).get("hs300") or {}).get("price")
+    quotes = engine.market.quotes(list(engine.account.positions))
+    hs = (engine.market.index_quotes().get("hs300") or {}).get("price")
     engine.store.set_meta("trigger_ref", {"hs300": hs, "prices": {c: q["price"] for c, q in quotes.items()},
                                           "limit": {c: limit_state(q) for c, q in quotes.items()}})
 
@@ -91,7 +91,7 @@ def tick(engine: AgentEngine, now: datetime) -> dict:
     """一次盘中巡检：先机械执行退出计划，再判断是否需要决策（定时或事件，10 分钟防抖）。"""
     s, store = engine.settings, engine.store
     holdings = list(engine.account.positions)
-    quotes = engine.market.quotes(holdings, now=now) if holdings else {}
+    quotes = engine.market.quotes(holdings) if holdings else {}
     out = {"exits": engine.check_exit_plans(now, quotes), "decision": None}
     if debounced(now, s, store):
         return out
@@ -99,7 +99,7 @@ def tick(engine: AgentEngine, now: datetime) -> dict:
     trigger = "scheduled" if sid else None
     ref = store.get_meta("trigger_ref")
     if trigger is None and ref:
-        trigger = detect_trigger(now, s, ref, quotes, engine.market.index_quotes(now=now), list(engine.account.positions))
+        trigger = detect_trigger(now, s, ref, quotes, engine.market.index_quotes(), list(engine.account.positions))
     if trigger:
         result = engine.run_round(trigger, now, decision_id=sid, session="盘中")
         if result["status"] != "skipped":

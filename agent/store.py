@@ -33,11 +33,11 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS agent_playbook (
         id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, created TEXT NOT NULL,
         text TEXT NOT NULL, evidence TEXT, falsification TEXT,
-        status TEXT NOT NULL DEFAULT 'active', expires TEXT)""",
+        status TEXT NOT NULL DEFAULT 'active', expires TEXT, verified INTEGER NOT NULL DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS agent_outcomes (
         agent_id TEXT NOT NULL, order_id INTEGER NOT NULL, horizon INTEGER NOT NULL,
         code TEXT NOT NULL, side TEXT NOT NULL, trade_date TEXT NOT NULL, eval_date TEXT NOT NULL,
-        ret_pct REAL, hs300_ret_pct REAL, plan_hit TEXT, plan_day INTEGER,
+        ret_pct REAL, hs300_ret_pct REAL, pool_ret_pct REAL, plan_hit TEXT, plan_day INTEGER,
         PRIMARY KEY (agent_id, order_id, horizon))""",
     """CREATE TABLE IF NOT EXISTS agent_reflections (
         agent_id TEXT NOT NULL, trade_date TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, prompt TEXT,
@@ -249,9 +249,10 @@ class AgentStore:
                          (self.agent_id, kind, date)) is not None
 
     def active_playbook(self, now: str, limit: int = 10) -> List[dict]:
+        """盘中提示词用的经验：只含通过历史回验的。未验证的只在复盘里出现。"""
         return self._all(
             "SELECT id, created, text, evidence, falsification, expires FROM agent_playbook WHERE agent_id=? AND status='active' "
-            "AND (expires IS NULL OR expires='' OR expires>?) ORDER BY id DESC LIMIT ?", (self.agent_id, now, limit))
+            "AND verified=1 AND (expires IS NULL OR expires='' OR expires>?) ORDER BY id DESC LIMIT ?", (self.agent_id, now, limit))
 
     # ── 事后评估 ──────────────────────────────────────────────────────
     def filled_orders(self, since_date: str) -> List[dict]:
@@ -266,9 +267,9 @@ class AgentStore:
         with closing(self._connect()) as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO agent_outcomes (agent_id, order_id, horizon, code, side, trade_date, eval_date, "
-                "ret_pct, hs300_ret_pct, plan_hit, plan_day) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "ret_pct, hs300_ret_pct, pool_ret_pct, plan_hit, plan_day) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [(self.agent_id, r["order_id"], r["horizon"], r["code"], r["side"], r["trade_date"], r["eval_date"],
-                  r["ret_pct"], r["hs300_ret_pct"], r.get("plan_hit"), r.get("plan_day")) for r in rows])
+                  r["ret_pct"], r["hs300_ret_pct"], r.get("pool_ret_pct"), r.get("plan_hit"), r.get("plan_day")) for r in rows])
             conn.commit()
 
     def outcomes_between(self, after: str, upto: str) -> List[dict]:
@@ -286,13 +287,13 @@ class AgentStore:
 
     def playbook_all_active(self) -> List[dict]:
         """所有 status=active 的经验（含已过期但尚未标记的），复盘时用来判断与清理。"""
-        return self._all("SELECT id, created, text, evidence, falsification, expires FROM agent_playbook "
+        return self._all("SELECT id, created, text, evidence, falsification, expires, verified FROM agent_playbook "
                          "WHERE agent_id=? AND status='active' ORDER BY id", (self.agent_id,))
 
     def save_reflection(self, trade_date: str, row: dict, playbook: dict = None) -> List[int]:
         """复盘行与手册变更在同一个事务里提交：要么全部生效，要么都不动。
 
-        playbook = {"changes": [(id, {列: 值})], "lessons": [{created, text, evidence, falsification, expires}]}；
+        playbook = {"changes": [(id, {列: 值})], "lessons": [{created, text, evidence, falsification, expires, verified}]}；
         为 None（失败/干跑之外的写入）时不碰手册，也不做过期标记。返回新经验的 id。
         """
         ids = []
@@ -304,9 +305,9 @@ class AgentStore:
                     conn.execute(f"UPDATE agent_playbook SET {', '.join(f'{k}=?' for k in cols)} WHERE id=? AND agent_id=?",
                                  (*cols.values(), pid, self.agent_id))
                 for lesson in playbook["lessons"]:
-                    cur = conn.execute("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, expires) "
-                                       "VALUES (?,?,?,?,?,?)", (self.agent_id, lesson["created"], lesson["text"], lesson["evidence"],
-                                                                lesson["falsification"], lesson["expires"]))
+                    cur = conn.execute("INSERT INTO agent_playbook (agent_id, created, text, evidence, falsification, expires, verified) "
+                                       "VALUES (?,?,?,?,?,?,?)", (self.agent_id, lesson["created"], lesson["text"], lesson["evidence"],
+                                                                  lesson["falsification"], lesson["expires"], int(lesson["verified"])))
                     ids.append(cur.lastrowid)
             if row.get("parsed") is not None and not isinstance(row["parsed"], str):
                 row = {**row, "parsed": _j(row["parsed"])}

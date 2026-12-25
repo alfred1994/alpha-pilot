@@ -66,8 +66,8 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
     today = now.strftime("%Y-%m-%d")
     holdings_codes = list(account.positions)
     universe = market.universe()
-    quotes = market.quotes(list(dict.fromkeys(holdings_codes + universe)), now=now)
-    indices = market.index_quotes(now=now)
+    quotes = market.quotes(list(dict.fromkeys(holdings_codes + universe)))
+    indices = market.index_quotes()
 
     prices = {c: quotes[c]["price"] for c in holdings_codes if c in quotes}
     equity = account.total_assets(prices)
@@ -86,13 +86,12 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
         q, h, f = quotes[code], hist.get(code, {}), fundamentals.get(code, {})
         sent = per_stock_sent.get(code)
         avg_amt = h.get("avg_amount20")
-        amt_ratio = (q.get("amount") or 0) / avg_amt if avg_amt and avg_amt > 0 else None
         return {
             "code": code, "name": q.get("name"), "price": _r(q.get("price")), "chg_pct": _r(q.get("change_pct")),
             "ret5": _r(h.get("ret5")), "ret20": _r(h.get("ret20")), "vol20": _r(h.get("vol20")),
             "pos60": _r(h.get("pos60")), "ma20_bias": _r(h.get("ma20_bias")), "atr_pct": _r(h.get("atr_pct")),
             "amount_yi": _r((q.get("amount") or 0) / 1e8), "avg_amount20_yi": _r(avg_amt / 1e8) if avg_amt else None,
-            "amt_ratio": _r(amt_ratio),
+            "vol_ratio": _r(q.get("vol_ratio")), "turnover": _r(q.get("turnover")), "float_mv_yi": _r(q.get("float_mv_yi")),
             **{k: _r(f.get(k)) for k in ("pe", "pb", "roe", "np_yoy")},
             "st": int("ST" in str(q.get("name") or "").upper()), "limit": limit_state(q), "industry": industries.get(code, ""),
             "news": f"利好{sent['positive']}/中性{sent['neutral']}/利空{sent['negative']}" if sent else "",
@@ -190,7 +189,7 @@ def build(settings: AgentSettings, market, account, store, *, now, trigger: str,
                    "max_positions": settings.max_positions, "min_amount_yi": settings.min_amount / 1e8,
                    "min_order_value": settings.min_order_value, "max_buys_per_day": settings.max_buys_per_day,
                    "max_turnover": settings.max_turnover, "daily_loss_halt": settings.daily_loss_halt,
-                   "drawdown_pause": settings.drawdown_pause, **fees},
+                   "drawdown_cut": settings.drawdown_cut, "drawdown_exposure": settings.drawdown_exposure, **fees},
     }
     return Observation(data, quotes, hist, industries, rows)
 
@@ -200,7 +199,7 @@ def _row(r: dict) -> str:
         return "-" if r.get(key) is None else f"{r[key]}{unit}"
     return (f"{r['code']} {r['name']} | {r.get('src', '')} | 价{v('price')} 日{v('chg_pct', '%')} 5日{v('ret5', '%')} 20日{v('ret20', '%')} "
             f"波动{v('vol20', '%')} 60分位{v('pos60')} MA20偏{v('ma20_bias', '%')} ATR{v('atr_pct', '%')} "
-            f"额{v('amount_yi')}亿/20日均{v('avg_amount20_yi')}亿(量比{v('amt_ratio')}) "
+            f"额{v('amount_yi')}亿/20日均{v('avg_amount20_yi')}亿 量比{v('vol_ratio')} 换手{v('turnover', '%')} 流通市值{v('float_mv_yi')}亿 "
             f"PE{v('pe')} PB{v('pb')} ROE{v('roe', '%')} 净利同比{v('np_yoy', '%')} {r.get('limit') or ''} "
             f"行业:{r.get('industry') or '未知'} 新闻{r.get('news') or '无'}")
 
@@ -213,7 +212,7 @@ def render(data: dict) -> str:
 只能交易沪深主板与创业板普通股；可以买ST/*ST（主板涨跌幅限制同为10%，*ST有退市风险），不能买名称带“退”的退市整理股；可对已持仓标的加仓：target_weight 是加仓后该标的占总资产的目标比例（系统只补差额），加仓部分当日同样T+1锁定，原有部分不受影响。
 护栏(超限会被拒绝或裁剪，并在下轮告知原因)：单票≤{lim['max_weight']:.0%}总资产；总仓位≤{lim['max_exposure']:.0%}；单行业≤{lim['max_industry']:.0%}；
 持仓≤{lim['max_positions']}只；20日均成交额≥{lim['min_amount_yi']:.1f}亿；单笔≥{lim['min_order_value']:.0f}元；每日新开仓≤{lim['max_buys_per_day']}次；
-当日买入额≤{lim['max_turnover']:.0%}总资产；当日亏损≥{lim['daily_loss_halt']:.0%}禁止新买；距峰值回撤≥{lim['drawdown_pause']:.0%}暂停新买(均可卖出)。""")
+当日买入额≤{lim['max_turnover']:.0%}总资产；当日亏损≥{lim['daily_loss_halt']:.0%}禁止新买(可卖出)；距峰值回撤≥{lim['drawdown_cut']:.0%}后总仓位上限降为{lim['drawdown_exposure']:.0%}。""")
     lines.append(f"""【账户】总资产{a['total_assets']:,.0f} 现金{a['cash']:,.0f} 持仓市值{a['market_value']:,.0f} 仓位{a['exposure']:.1%}
 今日{a['today_pnl_pct']:+.2f}% | 自起始({a['initial_cash']:,.0f})累计{a['since_start_pct']:+.2f}% | 同期沪深300 {('%+.2f%%' % a['hs300_since_start_pct']) if a['hs300_since_start_pct'] is not None else '未知'} | 超额{('%+.2f%%' % a['excess_vs_hs300_pct']) if a['excess_vs_hs300_pct'] is not None else '未知'} | 距峰值回撤{a['drawdown_from_peak_pct']:.2f}%
 今日已开仓{a['buys_today']}次，买入额占比{a['buy_turnover_today_pct']:.1f}%；剩余可开仓{max(0, lim['max_buys_per_day'] - a['buys_today'])}次，剩余买入额度{max(0.0, lim['max_turnover'] * 100 - a['buy_turnover_today_pct']):.1f}%。

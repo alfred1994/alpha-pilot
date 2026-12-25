@@ -40,7 +40,8 @@ class AgentSettings:
     max_buys_per_day: int = 6
     max_turnover: float = 0.60     # 当日累计买入额 / 总资产
     daily_loss_halt: float = 0.03  # 当日亏损达此比例后禁止新买
-    drawdown_pause: float = 0.15   # 距峰值回撤达此比例后暂停新买
+    drawdown_cut: float = 0.15     # 距峰值回撤达此比例后，总仓位上限降为 drawdown_exposure
+    drawdown_exposure: float = 0.50
     max_quote_age_seconds: int = 300
     # 节奏
     schedule: Tuple[str, ...] = tuple(DEFAULT_SCHEDULE.split(","))
@@ -79,7 +80,8 @@ class AgentSettings:
             max_buys_per_day=_int(env, "AGENT_MAX_BUYS_PER_DAY", 6),
             max_turnover=_float(env, "AGENT_MAX_TURNOVER", 0.60),
             daily_loss_halt=_float(env, "AGENT_DAILY_LOSS_HALT", 0.03),
-            drawdown_pause=_float(env, "AGENT_DRAWDOWN_PAUSE", 0.15),
+            drawdown_cut=_float(env, "AGENT_DRAWDOWN_CUT", 0.15),
+            drawdown_exposure=_float(env, "AGENT_DRAWDOWN_EXPOSURE", 0.50),
             max_quote_age_seconds=_int(env, "AGENT_MAX_QUOTE_AGE", 300),
             schedule=schedule,
             slot_grace_minutes=_int(env, "AGENT_SLOT_GRACE_MIN", 20),
@@ -101,7 +103,7 @@ class AgentSettings:
         if not 0 < self.max_weight <= MAX_SINGLE_PCT:
             # 纸面账户引擎对单票硬限 MAX_SINGLE_PCT，护栏不得宣称更宽的上限
             raise ValueError(f"AGENT_MAX_WEIGHT 必须在 (0, {MAX_SINGLE_PCT}] 内")
-        for name in ("max_exposure", "max_industry", "max_turnover"):
+        for name in ("max_exposure", "max_industry", "max_turnover", "drawdown_exposure"):
             if not 0 < getattr(self, name) <= 1.5:
                 raise ValueError(f"{name} 超出合理范围")
         if self.initial_cash <= 0 or self.max_positions < 1 or not self.schedule:

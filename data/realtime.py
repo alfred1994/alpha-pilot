@@ -29,6 +29,8 @@ class RealtimeQuote:
     pe: float           # 市盈率
     market_cap: float   # 总市值(亿)
     timestamp: str      # 数据时间
+    float_cap: float = 0      # 流通市值(亿)
+    volume_ratio: float = 0   # 量比：已按开盘时长折算，1=近5日同期水平
 
 
 def _parse_tencent_line(line: str) -> Optional[RealtimeQuote]:
@@ -57,7 +59,9 @@ def _parse_tencent_line(line: str) -> Optional[RealtimeQuote]:
             change_pct=float(parts[32]) if parts[32] else 0,
             turnover=float(parts[38]) if parts[38] else 0,
             pe=float(parts[39]) if parts[39] else 0,
-            market_cap=float(parts[45]) / 10000 if parts[45] else 0,  # 万→亿
+            market_cap=float(parts[45]) if parts[45] else 0,   # 接口单位就是亿
+            float_cap=float(parts[44]) if parts[44] else 0,
+            volume_ratio=float(parts[49]) if parts[49] else 0,
             # 缺时间戳时留空（validate_quote 会 fail-closed 拒绝），
             # 不得用当前时间顶替——那会让过期快照绕过新鲜度校验。
             timestamp=parts[30] if parts[30] else "",
