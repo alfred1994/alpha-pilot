@@ -4,10 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AlphaPilot - 个人 AI 交易员</title>
-    <meta name="description" content="AlphaPilot 个人 AI 交易员仪表盘：展示 A 股模拟盘账户净值与收益、AI 候选覆盖与事后验证、决策流水、策略复盘与系统运行健康。模拟盘研究系统，不构成投资建议。">
+    <meta name="description" content="AI 自主交易员的 A 股模拟账户：净值与沪深300对比、持仓与退出计划、每轮决策、经验手册和运行状态。模拟盘，不构成投资建议。">
     <link rel="canonical" href="https://alphapilot.pp.ua/">
     <meta property="og:title" content="AlphaPilot - 个人 AI 交易员">
-    <meta property="og:description" content="A 股模拟盘 AI 交易员仪表盘：收益表现、候选验证、决策流水、策略复盘与运行健康。">
+    <meta property="og:description" content="AI 自主交易员的 A 股模拟账户：净值、持仓、每轮决策与运行状态。">
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://alphapilot.pp.ua/">
     <link rel="icon" href="favicon.ico?v=2026110201" sizes="48x48">
@@ -16,9 +16,9 @@
     <script src="vendor/lucide.min.js?v=2026080201" defer></script>
     <script src="vendor/echarts.min.js?v=2026080201" defer></script>
     <meta name="theme-color" content="#101512">
-    <link rel="stylesheet" href="css/styles.css?v=2026100901">
-    <link rel="stylesheet" href="css/research.css?v=2026100901">
-    <link rel="stylesheet" href="css/console.css?v=2026100901">
+    <link rel="stylesheet" href="css/styles.css?v=2026122501">
+    <link rel="stylesheet" href="css/console.css?v=2026122501">
+    <link rel="stylesheet" href="css/agent.css?v=2026122501">
     <link rel="stylesheet" href="css/lottery.css?v=2026122301">
 </head>
 <body>
@@ -30,17 +30,15 @@
                 <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 24 14 7h4l9 17M10 19h12M17 7l-4 17" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
                 <span>
                     <strong>AlphaPilot</strong>
-                    <small>个人量化研究台</small>
+                    <small>AI 自主模拟交易</small>
                 </span>
             </a>
             <nav class="main-nav" aria-label="主导航">
                 <span class="nav-label">股票 · A 股模拟盘</span>
                 <button class="nav-btn active" data-tab="dashboard" data-domain="stock"><i data-lucide="layout-dashboard"></i><span>账户总览</span></button>
-                <button class="nav-btn" data-tab="returns" data-domain="stock"><i data-lucide="trending-up"></i><span>收益表现</span></button>
-                <button class="nav-btn" data-tab="research" data-domain="stock"><i data-lucide="scan-search"></i><span>候选验证</span></button>
-                <button class="nav-btn" data-tab="decisions" data-domain="stock"><i data-lucide="route"></i><span>决策流水</span></button>
-                <button class="nav-btn" data-tab="evolution" data-domain="stock"><i data-lucide="brain"></i><span>策略与复盘</span></button>
-                <button class="nav-btn" data-tab="health" data-domain="stock"><i data-lucide="activity"></i><span>运行健康</span></button>
+                <button class="nav-btn" data-tab="decisions" data-domain="stock"><i data-lucide="route"></i><span>每日决策</span></button>
+                <button class="nav-btn" data-tab="playbook" data-domain="stock"><i data-lucide="brain"></i><span>经验手册</span></button>
+                <button class="nav-btn" data-tab="health" data-domain="stock"><i data-lucide="activity"></i><span>运行状态</span></button>
                 <span class="nav-label nav-label-group">体彩 · NBA 纸面验证</span>
                 <button class="nav-btn" data-tab="lottery-games" data-domain="lottery"><i data-lucide="calendar-days"></i><span>每日比赛</span></button>
                 <button class="nav-btn" data-tab="lottery" data-domain="lottery"><i data-lucide="trophy"></i><span>战绩统计</span></button>
@@ -51,7 +49,7 @@
                 <span class="state-dot" id="status-pulse"></span>
                 <div>
                     <strong id="header-trader-state">状态读取中</strong>
-                    <small><span id="header-regime">市场环境 -</span> · <span id="header-assets">净值 -</span></small>
+                    <small id="header-assets">模拟账户</small>
                 </div>
             </div>
             <div class="sidebar-note"><i data-lucide="shield-check"></i><div><strong>模拟盘 · 只读看板</strong><p>记录每一次判断，验证每一个假设。</p></div></div>
@@ -63,202 +61,50 @@
                 <div class="workspace-tools"><a class="text-button" href="/workspace/">登录工作台<i data-lucide="arrow-up-right" aria-hidden="true"></i></a><span id="workspace-sync">正在同步</span><button class="icon-button" id="refresh-dashboard" aria-label="刷新看板" title="刷新看板"><i data-lucide="refresh-cw"></i></button><span class="read-only-badge"><i data-lucide="eye"></i>只读</span></div>
             </div>
             <p class="data-notice" id="data-notice" role="status" hidden></p>
-            <div class="alert-banner" id="autopilot-alert-bar" hidden>
-                <i data-lucide="alert-triangle"></i>
-                <div><strong>运行提醒</strong><span id="alert-message">-</span></div>
-            </div>
-
             <section class="tab-content active" id="tab-dashboard">
-                <div class="overview-heading"><div><p class="overview-date" id="overview-date">正在读取交易日</p><h1>账户总览<span class="heading-dot">.</span></h1><p>资金表现、市场变化与智能体的下一步。</p></div><div class="market-badge"><i data-lucide="candlestick-chart"></i><span id="overview-regime">市场环境待识别</span></div></div>
-
+                <div class="overview-heading"><div><h1>账户总览<span class="heading-dot">.</span></h1><p id="overview-note">AI 自己选股、自己下单的 A 股模拟账户，目标是跑赢沪深300。</p></div><div class="market-badge"><i data-lucide="cpu"></i><span id="overview-model">模型 -</span></div></div>
                 <section class="metric-grid account-summary" aria-label="模拟账户摘要">
-                    <article class="metric-card balance-card"><div class="metric-label"><span>账户净值 <small>CNY</small></span><i data-lucide="wallet"></i></div><strong id="total-assets">-</strong><small id="total-pnl">-</small><div class="balance-caption">模拟账户 · 人民币</div></article>
-                    <article class="metric-card"><div class="metric-label"><span>今日盈亏</span><i data-lucide="trending-up"></i></div><strong id="daily-pnl">-</strong><small>按最近账户快照</small></article>
-                    <article class="metric-card"><div class="metric-label"><span>可用资金</span><i data-lucide="banknote"></i></div><strong id="available-cash">-</strong><small id="cash-ratio">-</small><div class="cash-track" aria-hidden="true"><span id="cash-track-fill"></span></div></article>
-                    <article class="metric-card"><div class="metric-label"><span>当前持仓</span><i data-lucide="layers-2"></i></div><strong id="position-count">-</strong><small id="position-value">-</small></article>
+                    <article class="metric-card balance-card"><div class="metric-label"><span>总资产（元）</span><i data-lucide="wallet"></i></div><strong id="total-assets">-</strong><small id="total-note">-</small></article>
+                    <article class="metric-card"><div class="metric-label"><span>相对沪深300</span><i data-lucide="scale"></i></div><strong id="excess">-</strong><small id="excess-note">-</small></article>
+                    <article class="metric-card"><div class="metric-label"><span>今日</span><i data-lucide="calendar"></i></div><strong id="today-pct">-</strong><small id="today-note">-</small></article>
+                    <article class="metric-card"><div class="metric-label"><span>距最高点回撤</span><i data-lucide="trending-down"></i></div><strong id="drawdown">-</strong><small id="drawdown-note">-</small></article>
                 </section>
-
                 <div class="overview-grid">
                     <article class="card performance-card">
-                        <div class="section-heading compact"><div><span class="eyebrow">资产轨迹</span><h2>账户净值</h2></div><button class="text-button" data-navigate="returns">收益详情<i data-lucide="arrow-up-right"></i></button></div>
-                        <div class="chart-meta"><span class="chart-legend"><i></i>账户净值 <span>人民币</span></span><span class="period-label">最近 30 日</span></div>
-                        <p class="chart-status" id="performance-status" role="status">正在读取净值快照</p>
-                        <div class="chart-container" id="perf-chart"></div>
-                        <div class="chart-foot"><span id="trade-count">-</span><span>按实际账户快照展示</span></div>
+                        <div class="section-heading compact"><h2>累计收益与沪深300</h2><div class="curve-legend"><span><i></i>AI 账户</span><span class="index"><i></i>沪深300</span></div></div>
+                        <p class="chart-status" id="curve-status" role="status">正在读取净值</p>
+                        <div class="chart-container" id="curve-chart" role="img" aria-label="AI 账户与沪深300 累计收益曲线"></div>
+                        <details class="curve-table"><summary>查看每日数据</summary><div class="table-wrap"><table><caption>每日累计收益</caption><thead><tr><th scope="col">日期</th><th scope="col">AI 账户</th><th scope="col">沪深300</th><th scope="col">差值</th></tr></thead><tbody id="curve-rows"></tbody></table></div></details>
                     </article>
-                    <article class="trader-brief" id="trader-brief-card">
-                    <div class="brief-title"><span class="eyebrow"><i data-lucide="sparkles"></i>交易员简报</span><span class="brief-live-dot" aria-hidden="true"></span></div>
-                    <div class="brief-copy">
-                        <div class="brief-meta">
-                            <span class="state-pill" id="trader-state">读取中</span>
-                            <span id="trader-date">-</span>
-                            <span id="trader-market-status">-</span>
-                        </div>
-                        <h2 id="trader-headline">正在读取 AI 交易员状态</h2>
-                        <p id="trader-explanation">系统正在汇总今日扫描、判断、计划和执行事实。</p>
-                    </div>
-                    <div class="next-action">
-                        <span><i data-lucide="corner-down-right"></i>下一动作</span>
-                        <strong id="trader-next-action">-</strong>
-                        <small id="trader-last-loop">最后循环 -</small>
-                    </div>
-                </article>
-                </div>
-
-                <div class="overview-grid market-area">
-                <article class="card market-card" aria-label="市场温度与证据">
-                    <div class="section-heading compact"><div><span class="eyebrow">市场观察</span><h2>市场温度与证据</h2></div><button class="text-button" id="open-research">候选验证<i data-lucide="arrow-up-right"></i></button></div>
-                    <p id="market-evidence-status" role="status">正在读取市场快照</p>
-                    <div class="research-metrics" id="market-evidence-metrics"></div>
-                    <p class="research-note" id="market-evidence-note">仅使用已落库证据，不生成额外温度分。</p>
-                </article>
-                <article class="card allocation-card">
-                    <div class="section-heading compact"><div><span class="eyebrow">风险暴露</span><h2>资金分布</h2></div><i class="section-icon" data-lucide="pie-chart"></i></div>
-                    <div class="allocation-overview"><div class="allocation-ring" id="allocation-ring" role="img" aria-label="正在读取资金分布"><div><strong id="allocation-ratio">—</strong><span>资金使用率</span></div></div><div class="allocation-legend"><div><i></i><span>可用资金</span><strong id="allocation-cash">—</strong></div><div><i></i><span>持仓市值</span><strong id="allocation-invested">—</strong></div></div></div>
-                    <div class="positions-list" id="positions-list"><div class="empty-state">正在读取持仓</div></div>
-                </article>
-                </div>
-
-                <section class="capability-rail" id="capability-rail" aria-label="交易能力状态">
-                    <div class="empty-state">正在读取能力状态</div>
-                </section>
-
-                <article class="card journey-card">
-                    <div class="section-heading">
-                        <div><span class="eyebrow">今日事实</span><h2>决策旅程</h2></div>
-                        <p>从发现候选到模拟成交；观察结论不等于交易信号。</p>
-                    </div>
-                    <div class="journey-funnel" id="journey-funnel" role="img" aria-label="今日决策漏斗：候选、打分、LLM 判断、观察、信号、计划与成交数量"></div>
-                    <ul class="journey-values" id="journey-values" aria-label="今日决策阶段数值"></ul>
-                    <div class="journey-links"><button type="button" id="journey-all-candidates">查看全部候选<i data-lucide="arrow-right"></i></button><button type="button" id="journey-rejected-candidates">查看被拒绝的候选<i data-lucide="arrow-right"></i></button></div>
-                    <div class="journey-foot" id="journey-foot">今日尚无决策旅程事实。</div>
-                </article>
-
-                <div class="two-column">
-                    <article class="card">
-                        <div class="section-heading compact"><div><span class="eyebrow">执行解释</span><h2>计划结果</h2></div></div>
-                        <div class="execution-totals">
-                            <div><span>风控阻断</span><strong id="audit-blocked">0</strong></div>
-                            <div><span>正常跳过</span><strong id="audit-skipped">0</strong></div>
-                            <div><span>执行失败</span><strong id="audit-failed">0</strong></div>
-                        </div>
-                        <div class="fact-list" id="order-audit-list"><div class="empty-state">今日没有订单执行记录</div></div>
-                    </article>
-                    <article class="card">
-                        <div class="section-heading compact"><div><span class="eyebrow">策略交接</span><h2>当前与下一交易日</h2></div></div>
-                        <div class="strategy-handoff">
-                            <div class="strategy-mini current">
-                                <span>当前执行</span><strong id="current-strategy-intent">等待策略</strong><small id="current-strategy-meta">-</small>
-                            </div>
-                            <i data-lucide="arrow-right"></i>
-                            <div class="strategy-mini pending">
-                                <span>下一交易日</span><strong id="pending-strategy-intent">尚未生成</strong><small id="pending-strategy-meta">-</small>
-                            </div>
-                        </div>
-                        <div class="strategy-diff-list" id="strategy-diff-list"><div class="empty-state">暂无策略参数变化</div></div>
+                    <article class="trader-brief">
+                        <div class="brief-title"><span class="eyebrow">最近一轮决策</span><button class="text-button" data-navigate="decisions">全部决策<i data-lucide="arrow-up-right"></i></button></div>
+                        <div id="latest-decision"><p class="empty-state">正在读取</p></div>
                     </article>
                 </div>
-
                 <article class="card">
-                    <div class="section-heading compact"><div><span class="eyebrow">执行事实</span><h2>最近模拟成交</h2></div></div>
-                    <div class="table-wrap">
-                        <table><caption>最近模拟成交明细</caption><thead><tr><th scope="col">时间</th><th scope="col">标的</th><th scope="col">动作</th><th scope="col">价格</th><th scope="col">数量</th><th scope="col">盈亏</th><th scope="col">原因</th></tr></thead><tbody id="trades-table-body"><tr><td colspan="7">读取中</td></tr></tbody></table>
-                    </div>
+                    <div class="section-heading compact"><h2>持仓与退出计划</h2><span class="agent-note" id="holdings-note"></span></div>
+                    <div class="holding-grid" id="holdings-list"><p class="empty-state">正在读取持仓</p></div>
                 </article>
-            </section>
-
-            <section class="tab-content" id="tab-returns">
-                <div class="page-heading"><div><span class="eyebrow">账户结果与同期市场</span><h2>收益表现</h2></div><p>当前展示资产变化口径，未调整出入金，不等于已核实投资收益。</p></div>
-                <div class="filter-bar research-filters">
-                    <button data-return-period="week">本周</button><button data-return-period="month">本月</button><button data-return-period="year">今年</button>
-                    <label>开始日期 <input id="returns-start" type="date"></label><label>结束日期 <input id="returns-end" type="date"></label><button id="returns-apply">查询 / 刷新</button>
-                </div>
-                <p id="returns-status" role="status">等待读取区间</p>
-                <section class="metric-grid">
-                    <article class="metric-card"><span>期初 → 期末资产</span><strong id="returns-assets">-</strong><small>实际快照收盘值</small></article>
-                    <article class="metric-card"><span>区间资产变化</span><strong id="returns-change">-</strong><small>非资金流调整后盈亏</small></article>
-                    <article class="metric-card"><span>资产变化率</span><strong id="returns-rate">-</strong><small>未调整出入金</small></article>
-                    <article class="metric-card"><span>同期沪深300</span><strong id="returns-benchmark">-</strong><small>同起止日期收盘价</small></article>
-                    <article class="metric-card"><span>相对基准变化差</span><strong id="returns-relative">-</strong><small>不是已核实的策略超额收益</small></article>
-                    <article class="metric-card"><span>区间资产最大回撤</span><strong id="returns-drawdown">-</strong><small>日终快照，未调整资金流</small></article>
-                </section>
-                <article class="card"><h2>区间走势</h2><p id="returns-chart-state" role="status">等待数据</p><div class="chart-container" id="returns-chart"></div></article>
-                <article class="card"><h2>逐日快照资产变化</h2><p>跨缺失日期时是跨期变化，不冒充单日盈亏。</p><div class="chart-container" id="returns-daily-chart"></div></article>
-                <article class="card"><h2>每日明细</h2><div class="table-wrap"><table><caption>每日账户与基准变化</caption><thead><tr><th scope="col">快照日期</th><th scope="col">总资产</th><th scope="col">对比快照日</th><th scope="col">资产变化</th><th scope="col">变化率</th><th scope="col">基准区间涨幅</th></tr></thead><tbody id="returns-rows"></tbody></table></div><p class="research-note" id="returns-note"></p></article>
-            </section>
-
-            <section class="tab-content" id="tab-research">
-                <div class="page-heading"><div><span class="eyebrow">从过程到结果</span><h2>候选覆盖与事后验证</h2></div><p>看清候选为何停留在观察，以及当时判断后的表现。不是交易建议。</p></div>
-                <div class="filter-bar research-filters">
-                    <label>开始日期 <input type="date" id="research-start"></label>
-                    <label>结束日期 <input type="date" id="research-end"></label>
-                    <label>拒绝阶段 <select id="research-layer">
-                        <option value="">全部阶段</option><option value="score_gate">评分不足</option>
-                        <option value="ranking_gate">判断名额限制</option><option value="llm">模型判断阶段</option>
-                        <option value="buy_budget">买入预算不足</option><option value="hold_unknown">观望原因未分类</option>
-                        <option value="legacy_unknown">历史原因未知</option>
-                    </select></label>
-                    <button id="research-retry">刷新</button>
-                </div>
-                <p id="research-scope" role="status">默认最近30个日历日；统计整个筛选范围，不仅是本页。</p>
-                <section class="metric-grid">
-                    <article class="metric-card"><span>已保存候选观察</span><strong id="research-observations">-</strong><small>同一股票可有多轮观察</small></article>
-                    <article class="metric-card"><span>独立股票</span><strong id="research-stocks">-</strong><small>所选范围按代码去重</small></article>
-                    <article class="metric-card"><span>记录模型动作</span><strong id="research-evaluated">-</strong><small>限已保存候选样本，不等于全部调用</small></article>
-                    <article class="metric-card"><span>T+5 已回填 / 观察数</span><strong id="research-matured">-</strong><small>无结果不按零收益计算</small></article>
-                </section>
-                <article class="card"><h2>筛选阶段与结果</h2><div class="research-groups" id="research-groups"></div><p class="research-note" id="research-note">等待样本口径</p></article>
-                <div class="section-heading"><h2>逐次候选证据</h2><div class="filter-bar"><button id="research-prev" disabled>上一页</button><span id="research-page" role="status">-</span><button id="research-next" disabled>下一页</button></div></div>
-                <div id="research-list" class="research-list"><p>正在读取候选记录</p></div>
             </section>
 
             <section class="tab-content" id="tab-decisions">
-                <div class="page-heading"><div><span class="eyebrow">判断不等于交易</span><h2>决策流水</h2></div><p>HOLD 是观察结论，只有 BUY 和 SELL 才是交易信号。</p></div>
-                <section class="metric-grid decision-metrics">
-                    <article class="metric-card"><span>有效判断</span><strong id="dec-total-count">-</strong><small>本页统计，已过滤模型无响应</small></article>
-                    <article class="metric-card"><span>交易信号</span><strong id="dec-signal-count">-</strong><small id="dec-buy-sell-ratio">-</small></article>
-                    <article class="metric-card"><span>观察结论</span><strong id="dec-observation-count">-</strong><small>HOLD</small></article>
-                    <article class="metric-card"><span>平均置信度</span><strong id="dec-avg-confidence">-</strong><small>最近有效判断</small></article>
-                </section>
-                <div class="filter-bar" id="decision-filters">
-                    <button class="filter-btn active" data-kind="all">全部</button>
-                    <button class="filter-btn" data-kind="signal">只看交易信号</button>
-                    <button class="filter-btn" data-kind="observation">只看观察结论</button>
-                </div>
-                <div class="filter-bar">
-                    <label>日期 <input type="date" id="decision-date"></label>
-                    <button id="decision-prev" disabled>上一页</button>
-                    <span id="decision-page"></span><button id="decision-next" disabled>下一页</button>
-                    <button id="decision-retry">刷新</button>
-                </div>
-                <div class="decision-list" id="decisions-list"><div class="empty-state">正在读取判断记录</div></div>
+                <div class="page-heading"><h2>每日决策</h2><p>每个定时时段或行情异动时，AI 先写筛选条件，再决定买卖。被系统规则拒绝的指令也会列出原因。</p></div>
+                <div class="filter-bar"><button id="day-prev" type="button">← 前一天</button><label>交易日 <select id="day-select"></select></label><button id="day-next" type="button">后一天 →</button><span class="agent-note" id="day-note" role="status"></span></div>
+                <article class="card" id="day-reflection" hidden><h2>收盘复盘</h2><p class="agent-text" id="day-reflection-text"></p></article>
+                <article class="card" id="day-exits" hidden><h2>系统按退出计划自动卖出</h2><ul class="order-list" id="day-exit-rows"></ul></article>
+                <div class="round-list" id="round-list"><p class="empty-state">正在读取决策</p></div>
             </section>
 
-            <section class="tab-content" id="tab-evolution">
-                <div class="page-heading"><div><span class="eyebrow">唯一策略事实源</span><h2>策略与复盘</h2></div><p>查看当前执行策略、下一交易日变化，以及上一假设是否被事实支持。</p></div>
-                <div class="two-column strategy-full-grid">
-                    <article class="card strategy-card" id="strategy-current-card"><div class="strategy-card-head"><span>当前执行</span><small id="strategy-current-date">-</small></div><h2 id="strategy-current-intent">等待策略</h2><p id="strategy-current-summary">-</p><dl id="strategy-current-params"></dl><div class="strategy-copy"><strong>当前假设</strong><p id="strategy-current-hypothesis">-</p></div></article>
-                    <article class="card strategy-card pending" id="strategy-pending-card"><div class="strategy-card-head"><span>下一交易日</span><small id="strategy-pending-date">-</small></div><h2 id="strategy-pending-intent">尚未生成</h2><p id="strategy-pending-summary">-</p><dl id="strategy-pending-params"></dl><div class="strategy-copy"><strong>调整依据</strong><p id="strategy-pending-rationale">-</p></div></article>
-                </div>
-                <div class="two-column">
-                    <article class="card"><div class="section-heading compact"><div><span class="eyebrow">参数变化</span><h2>策略差异</h2></div></div><div class="strategy-diff-list" id="strategy-page-diff"><div class="empty-state">暂无变化</div></div></article>
-                    <article class="card"><div class="section-heading compact"><div><span class="eyebrow">闭环验证</span><h2>上一假设评估</h2></div></div><div class="evaluation-card"><span class="evaluation-verdict" id="evaluation-verdict">证据不足</span><p id="evaluation-evidence">下一次日终复盘会依据实际漏斗和执行事实进行评估。</p></div></article>
-                </div>
-                <article class="card" id="shadow-card">
-                    <div class="section-heading compact"><div><span class="eyebrow">影子期 · 不改变实盘交易</span><h2>影子策略对比</h2></div><span class="shadow-status" id="shadow-status">正在读取</span></div>
-                    <p class="research-note">同一候选池与同一份打分，仅策略参数不同；T+5 净收益为反事实回填，不是实盘业绩。晋级需人工确认，不会自动切换正式策略。</p>
-                    <div class="shadow-board" id="shadow-board"><div class="empty-state">正在读取影子策略指标</div></div>
-                </article>
-                <article class="card"><div class="section-heading compact"><div><span class="eyebrow">可复用记忆</span><h2>复盘教训</h2></div></div><div class="filter-bar lessons-filter"><button class="filter-btn active" data-category="all">全部</button><button class="filter-btn" data-category="entry">入场</button><button class="filter-btn" data-category="execution">执行</button><button class="filter-btn" data-category="risk">风控</button><button class="filter-btn" data-category="general">综合</button></div><div class="lesson-list" id="lessons-list"><div class="empty-state">正在读取复盘记忆</div></div><div class="lessons-pagination"><span id="lessons-count" role="status"></span><button id="lessons-more" hidden>显示更多教训<i data-lucide="chevron-down"></i></button></div></article>
+            <section class="tab-content" id="tab-playbook">
+                <div class="page-heading"><h2>经验手册</h2><p>AI 每天收盘后写下的经验。只有在 2018–2021 和 2022–2024 两段历史里都有效的，才会进入第二天的决策。</p></div>
+                <div class="round-list" id="lesson-list"><p class="empty-state">正在读取经验</p></div>
+                <article class="card"><div class="section-heading compact"><h2>各类买法的实际效果</h2><span class="agent-note">买入后 5 个交易日，对比同轮候选股平均</span></div><div class="table-wrap"><table><caption>各类买法实际效果</caption><thead><tr><th scope="col">买法</th><th scope="col">笔数</th><th scope="col">平均超额</th><th scope="col">胜率</th></tr></thead><tbody id="setup-rows"></tbody></table></div></article>
             </section>
 
             <section class="tab-content" id="tab-health">
-                <div class="page-heading"><div><span class="eyebrow">服务存活不等于能力完整</span><h2>运行健康</h2></div><p>分别检查行情、信号、LLM、计划执行、日终复盘和自动循环。</p></div>
-                <div class="health-grid" id="health-capability-grid"><div class="empty-state">正在读取能力状态</div></div>
-                <div class="two-column">
-                    <article class="card"><div class="section-heading compact"><div><span class="eyebrow">需要关注</span><h2>当前提醒</h2></div></div><div class="fact-list" id="health-warning-list"><div class="empty-state">暂无提醒</div></div></article>
-                    <article class="card"><div class="section-heading compact"><div><span class="eyebrow">最近动作</span><h2>自动循环记录</h2></div></div><div class="timeline" id="health-event-list"><div class="empty-state">暂无动作记录</div></div></article>
-                </div>
+                <div class="page-heading"><h2>运行状态</h2><p>每 10 分钟检查一次，出现异常会发 Telegram 提醒。</p></div>
+                <div class="health-grid" id="health-list"><p class="empty-state">正在读取</p></div>
+                <article class="card"><div class="section-heading compact"><h2>每日 token 用量</h2><span class="agent-note" id="token-note"></span></div><div class="chart-container token-chart" id="token-chart" role="img" aria-label="每日 token 用量"></div><details class="curve-table"><summary>查看每日数据</summary><div class="table-wrap"><table><caption>每日 token 用量</caption><thead><tr><th scope="col">日期</th><th scope="col">输入</th><th scope="col">输出</th><th scope="col">合计</th></tr></thead><tbody id="token-rows"></tbody></table></div></details></article>
             </section>
 
             <section class="tab-content" id="tab-lottery">
@@ -352,20 +198,9 @@
             </section>
         </main>
 
-        <footer class="footer"><span id="footer-update-time">快照抓取时间 - · 底层数据时间未知</span><span>AlphaPilot · 模拟盘研究系统</span></footer>
+        <footer class="footer"><span id="footer-update-time">更新时间 -</span><span>AlphaPilot · 模拟盘研究系统</span></footer>
     </div>
 
-    <div class="modal" id="decision-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-hidden="true">
-        <div class="modal-panel">
-            <button class="modal-close" id="modal-close-btn" aria-label="关闭"><i data-lucide="x"></i></button>
-            <span class="eyebrow" id="modal-decision-type">观察结论</span>
-            <h2 id="modal-title">判断详情</h2>
-            <div class="modal-meta"><span>动作 <strong id="modal-action">-</strong></span><span>置信度 <strong id="modal-confidence">-</strong></span></div>
-            <div class="chart-container radar" id="radar-chart"></div>
-            <h3>判断依据</h3><p class="reasoning-text" id="modal-reasoning">-</p>
-        </div>
-    </div>
-
-    <script src="js/app.js?v=2026122301" type="module"></script>
+    <script src="js/app.js?v=2026122501" type="module"></script>
 </body>
 </html>

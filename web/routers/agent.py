@@ -116,11 +116,14 @@ def _day(day: Optional[str]) -> dict:
             "FROM agent_decisions WHERE agent_id=? AND trade_date=? AND dry_run=0 ORDER BY ts DESC", (store.agent_id, day)):
         parsed = _loads(d["parsed"])
         names.update({c["code"]: c["name"] for c in json.loads(d["candidates"] or "[]") if c.get("name")})
+        swap = parsed.get("swap_check")
         decisions.append({
             "time": d["ts"][11:16], "trigger": "定时" if d["trigger"] == "scheduled" else clean(d["trigger"].replace("event:", "事件 "), 60),
             "status": d["status"], "market_view": clean(parsed.get("market_view"), 400), "plan": clean(parsed.get("plan"), 400),
             "error": clean(d["error"], 160), "latency_seconds": round((d["latency_ms"] or 0) / 1000, 1),
             "tokens": (d["prompt_tokens"] or 0) + (d["completion_tokens"] or 0),
+            "swap_check": swap and {"weakest": names.get(swap["weakest"], clean(swap["weakest"], 12)), "challenger": names.get(swap["challenger"], clean(swap["challenger"], 12)),
+                                    "swap": swap["swap"], "reason": clean(swap["reason"], 160)},
             "screens": [{"name": clean(s.get("name"), 40), "matched": s.get("matched")} for s in json.loads(d["screens"] or "[]")],
             "actions": [{"code": a["code"], "name": names.get(a["code"], a["code"]), "action": a["action"], "target_weight": a.get("target_weight"),
                          "setup": clean(a.get("setup"), 40), "thesis": clean(a.get("thesis"), 240)} for a in parsed.get("actions") or []],

@@ -1,0 +1,81 @@
+/* AI 交易员的四个页签：账户总览、每日决策、经验手册、运行状态 */
+[hidden] { display: none !important; }
+.agent-note { font-size: 12px; color: var(--muted); }
+.agent-text { margin: 10px 0 0; font-size: 13px; line-height: 1.8; color: var(--muted); overflow-wrap: anywhere; }
+.agent-text b { font-weight: 500; color: var(--ink); }
+.empty-state { margin: 0; font-size: 13px; color: var(--muted); }
+#tab-dashboard .metric-card { min-height: 132px; }
+#tab-dashboard .metric-label > span, #tab-dashboard .metric-card > small, .overview-heading > div > p#overview-note { font-size: 12px; line-height: 1.6; }
+#tab-dashboard .metric-card > strong { margin: 12px 0 8px; font-size: clamp(22px, 2vw, 30px); }
+#tab-playbook .card > .section-heading, #tab-health .card > .section-heading { flex-wrap: wrap; }
+#tab-dashboard .card h2, #tab-decisions .card h2, #tab-playbook .card h2, #tab-health .card h2 { margin: 0; font-size: 16px; font-weight: 500; }
+#tab-decisions .page-heading p, #tab-playbook .page-heading p, #tab-health .page-heading p { font-size: 13px; }
+#tab-decisions .filter-bar label, #tab-decisions .filter-bar button { font-size: 13px; }
+
+.curve-legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+.curve-legend span { display: flex; align-items: center; gap: 6px; }
+.curve-legend i { width: 16px; border-top: 2px solid var(--accent); }
+.curve-legend .index i { border-top: 2px dashed var(--muted); }
+.performance-card .chart-status:empty { display: none; }
+.performance-card .chart-container { height: 280px; min-height: 280px; margin-top: 12px; }
+.token-chart { height: 220px; min-height: 220px; margin-top: 12px; }
+.curve-table, .screen-list { margin-top: 12px; font-size: 12px; color: var(--muted); }
+.curve-table summary, .screen-list summary { width: fit-content; cursor: pointer; padding: 6px 0; }
+.curve-table table, #tab-playbook table { min-width: 0; }
+.curve-table td, #tab-playbook td, #tab-playbook th { font-size: 13px; font-variant-numeric: tabular-nums; }
+.screen-list ul { margin: 4px 0 0; padding-left: 18px; line-height: 1.9; }
+.screen-list .round-list { margin-top: 10px; }
+
+.trader-brief .brief-title { margin-bottom: 14px; }
+.trader-brief .brief-title .eyebrow, .trader-brief .text-button { font-size: 12px; }
+.round-list { display: grid; gap: 14px; }
+.round-list > .card, #day-reflection, #day-exits { margin: 0; }
+#day-reflection, #day-exits { margin-bottom: 14px; }
+.round-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+.round-head time, .round-head > b { font-size: 14px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.round-view { margin: 10px 0 0; font-size: 14px; line-height: 1.8; color: var(--ink); overflow-wrap: anywhere; }
+.trade { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #ffffff05; }
+.trade-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; font-size: 14px; }
+.trade-head strong { font-weight: 500; }
+.trade .agent-text { margin-top: 6px; }
+.side { padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 500; }
+.side.buy { color: var(--up); background: #f2908318; }
+.side.sell { color: var(--down); background: #8ac5ad18; }
+.order-list { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.8; color: var(--muted); }
+.order-list b { font-weight: 500; color: var(--ink); }
+.order-list .rejected b, .order-list .failed b { color: var(--amber); }
+.badge { padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; }
+.badge.on { color: var(--accent); border-color: #c0dfa150; }
+
+.holding-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; margin-top: 18px; }
+.holding-card { padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: #ffffff04; }
+.holding-card header { display: flex; justify-content: space-between; gap: 12px; }
+.holding-card header > div { display: grid; gap: 2px; align-content: start; }
+.holding-card header strong { font-size: 15px; font-weight: 500; }
+.holding-pnl { text-align: right; font-variant-numeric: tabular-nums; }
+.holding-card dl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; margin: 14px 0 0; }
+.holding-card dt { font-size: 12px; color: var(--muted); }
+.holding-card dd { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.exit-plan { margin-top: 18px; }
+.exit-track { position: relative; height: 4px; border-radius: 4px; background: var(--line); }
+.exit-track i { position: absolute; top: 0; }
+.exit-track .bar { height: 4px; border-radius: 4px; }
+.exit-track .bar.gain, .exit-track .now.gain { background: var(--up); }
+.exit-track .bar.loss, .exit-track .now.loss { background: var(--down); }
+.exit-track .cost { top: -4px; width: 2px; height: 12px; margin-left: -1px; background: var(--muted); }
+.exit-track .now { top: -3px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; box-shadow: 0 0 0 2px var(--surface); }
+.exit-ends { display: flex; justify-content: space-between; gap: 12px; margin-top: 10px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+#tab-health .health-card { min-height: 0; }
+#tab-health .health-card header { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+#tab-health .health-card header b { font-weight: 500; }
+#tab-health .health-card.degraded header b { color: var(--up); }
+#tab-health .health-card h2 { margin: 12px 0 6px; font-size: 15px; }
+#tab-health .health-card p { margin: 0; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+
+@media (max-width: 760px) {
+    .holding-grid { grid-template-columns: 1fr; }
+    #tab-dashboard .trader-brief { display: block; }
+    .performance-card .chart-container { height: 240px; min-height: 240px; }
+    .performance-card .section-heading.compact { flex-wrap: wrap; }
+}
