@@ -215,7 +215,7 @@ class AgentEngine:
         """第一步调用：模型自己定筛选条件，在全市场执行后写入 obs.data；失败用中性默认筛选，不影响本轮决策。"""
         s = self.settings
         res = self.llm(llm_mod.SYSTEM_PROMPT, observation.render(obs.data) + "\n\n" + screen.SCREEN_SPEC, model=s.model,
-                       timeout=min(s.llm_timeout, 60), max_tokens=s.llm_max_tokens)
+                       timeout=s.llm_timeout, max_tokens=s.llm_max_tokens)
         screens, codes, dropped = screen.parse_screens(res.get("content"))
         obs.data["candidates"], meta = screen.select(obs.rows, screens, codes, s.candidate_cap)
         obs.data["screen"] = {**meta, "dropped": dropped, "error": res.get("error")}

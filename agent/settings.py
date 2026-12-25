@@ -53,8 +53,8 @@ class AgentSettings:
     # 观察与模型
     candidate_cap: int = 60
     recent_decisions: int = 5
-    llm_timeout: int = 120
-    llm_max_tokens: int = 4000
+    llm_timeout: int = 180
+    llm_max_tokens: int = 16000    # 推理过程也计入；一轮决策实测用到 7,400，给少了会只有推理、没有正文
     reflect_enabled: bool = True   # 收盘后每日复盘；AGENT_REFLECT=0 关闭（手册里已有的经验仍会进提示词）
 
     @classmethod
@@ -91,8 +91,8 @@ class AgentSettings:
             trigger_holding_pct=_float(env, "AGENT_TRIGGER_HOLDING_PCT", 4.0),
             candidate_cap=_int(env, "AGENT_CANDIDATE_CAP", 60),
             recent_decisions=_int(env, "AGENT_RECENT_DECISIONS", 5),
-            llm_timeout=_int(env, "AGENT_LLM_TIMEOUT", 120),
-            llm_max_tokens=_int(env, "AGENT_LLM_MAX_TOKENS", 4000),
+            llm_timeout=_int(env, "AGENT_LLM_TIMEOUT", 180),
+            llm_max_tokens=_int(env, "AGENT_LLM_MAX_TOKENS", 16000),
             reflect_enabled=str(env.get("AGENT_REFLECT", "1")).strip().lower() in ("1", "true", "yes", "on"),
         )
         settings.validate()

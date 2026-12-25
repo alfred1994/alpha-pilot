@@ -1123,6 +1123,13 @@ class ModelCallTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[1]["Authorization"], "Bearer sk-secret")
         self.assertNotIn("sk-secret", str(out))
 
+    def test_reasoning_that_eats_the_whole_output_budget_is_named(self):
+        reply = {"data": {"choices": [{"finish_reason": "length", "message": {"content": ""}}], "usage": {"completion_tokens": 10}}}
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}), patch.object(llm_mod, "_post_guarded", return_value=reply):
+            out = llm_mod.call_model("s", "u", **self.ARGS)
+        self.assertEqual((out["content"], out["usage"]["completion_tokens"]), (None, 10))
+        self.assertIn("输出上限 10 token", out["error"])
+
     @unittest.skipIf(os.name == "nt", "子进程硬超时只在 POSIX 生效")
     def test_hung_server_is_killed_at_the_hard_timeout(self):
         started = time.time()
