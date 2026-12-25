@@ -2,8 +2,10 @@
 
 Guidance for AI coding agents working on AlphaPilot.
 
-AlphaPilot is a research and paper-trading system for A-share market automation.
-Keep changes conservative, observable, and safe by default.
+AlphaPilot is a paper-trading system in which an LLM runs its own A-share account.
+`agent/` is the only trading engine; see `docs/architecture.md` for the data flow and
+`docs/ai-agent.md` for rules and prompts. Keep changes conservative, observable, and
+safe by default.
 
 ## Core Principles
 
@@ -20,15 +22,10 @@ Keep changes conservative, observable, and safe by default.
 ## Useful Local Commands
 
 ```bash
-python3 -m compileall -q web scheduler strategy execution data main.py config.py tests
-python3 tests/test_web_public_dashboard.py
-python3 tests/test_agent_driver_contract.py
-python3 tests/test_auto_control.py
-python3 tests/test_auto_watchdog.py
-python3 tests/test_auto_doctor.py
-python3 tests/test_auto_trader.py
-python3 tests/test_paper_readiness.py
-python3 tests/test_paper_bootstrap.py
+python3 -m compileall -q agent data execution lottery scheduler services web main.py config.py tests
+python3 scripts/run_tests.py            # every offline test
+python3 tests/test_ai_agent.py          # decisions, guardrails, fills
+python3 tests/test_web_dashboard.py     # public API is read-only and redacted
 ```
 
 Some checks require market-data or LLM credentials. If a test cannot run locally,
@@ -53,8 +50,8 @@ The production dashboard must not expose:
 - shell repair commands
 - broker credentials
 
-Control APIs should stay unmounted in production unless explicitly enabled for a
-private network.
+There are no control APIs. Pausing and resuming the trader is a server-side command
+(`main.py --pause` / `--resume`); keep it that way.
 
 ## Documentation Expectations
 
@@ -63,6 +60,7 @@ changes should mention rollback and verification steps.
 
 ## Git Hygiene
 
+- Pushing `main` deploys to production and restarts the trader: merge after the close.
 - Keep commits focused.
 - Do not rewrite unrelated user changes.
 - Do not remove safety checks or redaction layers to make a test pass.

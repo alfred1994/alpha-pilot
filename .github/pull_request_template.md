@@ -8,10 +8,10 @@
 
 - [ ] Documentation / 文档
 - [ ] Web cockpit / 仪表盘
-- [ ] AI driver or operations / AI 驾驶员或运维
+- [ ] AI trader / AI 交易员
 - [ ] Paper trading or execution / 模拟盘或执行
-- [ ] Watchdog, Doctor, or scheduler / 监控、自愈或调度
-- [ ] Data source or strategy / 数据源或策略
+- [ ] Scheduling, health checks, or deployment / 调度、监控或部署
+- [ ] Data source / 数据源
 - [ ] Tests or tooling / 测试或工具
 
 ## Safety Checklist / 安全清单
@@ -27,8 +27,8 @@
 <!-- Paste the commands you ran and their results. / 粘贴你运行过的验证命令和结果。 -->
 
 ```text
-python3 -m compileall -q web scheduler strategy execution data main.py config.py tests
-python3 tests/test_web_public_dashboard.py
+python3 -m compileall -q agent data execution lottery scheduler services web main.py config.py tests
+python3 scripts/run_tests.py
 ```
 
 ## Deployment Notes / 部署说明

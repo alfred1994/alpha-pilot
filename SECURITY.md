@@ -28,7 +28,7 @@ Never commit real credentials or runtime state. In particular, keep these out of
 Git:
 
 - `.env` and `.env.*`
-- LongBridge credentials
+- market-data API keys
 - LLM API keys
 - Telegram bot tokens and chat IDs
 - GitHub tokens
@@ -56,16 +56,13 @@ BROKER_MODE=paper
 In production mode, AlphaPilot:
 
 - disables `/docs` and `/openapi.json`
-- exposes public read-only status through `/api/public/status`
-- returns redacted status from `/api/status` unless explicitly configured otherwise
-- does not mount `/api/control/*` unless `ALPHAPILOT_ENABLE_CONTROL_API=true`
-- hides control panel UI from the public static dashboard
+- serves only GET endpoints on the public dashboard, redacted before they are returned
+- has no control API; pausing the trader is a server-side command
 - adds basic browser security headers
 - redacts token-like strings, internal paths, shell commands, and tracebacks
 
-Do not expose control endpoints to the public internet. If you intentionally enable
-them for a private network, use a strong `ALPHAPILOT_CONTROL_TOKEN`, HTTPS, and
-network-level access controls.
+The optional customer workspace (`ALPHAPILOT_WORKSPACE_ENABLED=1`) has its own login, CSRF
+protection and ledger. It cannot reach the AI trader's account.
 
 ## Trading Safety
 

@@ -32,23 +32,13 @@ Keep `BROKER_MODE=paper`.
 ## Useful Test Commands
 
 ```bash
-python3 -m compileall -q web scheduler strategy execution data main.py config.py tests
+python3 -m compileall -q agent data execution lottery scheduler services web main.py config.py tests
 python3 scripts/run_tests.py
-python3 tests/test_web_public_dashboard.py
-python3 tests/test_agent_driver_contract.py
-python3 tests/test_auto_control.py
-python3 tests/test_auto_watchdog.py
-python3 tests/test_auto_doctor.py
-python3 tests/test_auto_trader.py
-python3 tests/test_paper_readiness.py
-python3 tests/test_paper_bootstrap.py
 ```
 
-CI and local checks use `scripts/run_tests.py` to discover offline `test_*.py`
-scripts, each in a separate process with a timeout. Mock external providers: the
-runner rejects direct external network access even when a test catches the error.
-`test_low_position.py` and `test_phase1.py` remain manual integrations because they
-can use live market data. Run those separately only in an authorized environment.
+`scripts/run_tests.py` discovers every offline `tests/test_*.py` and runs each in its own
+process with a timeout. Mock external providers: the runner rejects direct external
+network access even when a test catches the error.
 
 ## Pull Request Checklist
 
@@ -64,7 +54,6 @@ can use live market data. Run those separately only in an authorized environment
 - Demo/sample data mode
 - Dashboard polish
 - Documentation improvements
-- More deterministic replay fixtures
 - Data-source adapter cleanup
 - Test coverage for failure and recovery paths
 
