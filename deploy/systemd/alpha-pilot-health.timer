@@ -1,8 +1,8 @@
 [Unit]
-Description=AlphaPilot 每 10 分钟健康检查
+Description=AlphaPilot 健康检查（8:00-23:50 每 10 分钟；当日故障在零点清零，不在半夜发恢复消息）
 
 [Timer]
-OnCalendar=*:0/10
+OnCalendar=*-*-* 08..23:0/10
 Persistent=false
 
 [Install]

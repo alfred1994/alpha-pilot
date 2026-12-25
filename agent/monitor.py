@@ -130,15 +130,15 @@ def _notify(items: List[dict], state_file: str, send) -> Optional[str]:
         state = {}
     bad = {i["name"]: i["detail"] for i in items if not i["ok"]}
     known, sent_at = set(state.get("failing") or []), float(state.get("sent_at") or 0)
-    text = None
+    lines = []
     if set(bad) - known or (bad and time.time() - sent_at >= REMIND_SECONDS):
-        text = "⚠️ <b>AlphaPilot 异常</b>\n" + "\n".join(f"• {_escape(k)}：{_escape(v)}" for k, v in bad.items())
-    elif known and not bad:
-        text = f"✅ AlphaPilot 已恢复：{_escape('、'.join(sorted(known)))}"
-    if text and not send(text):
+        lines += ["⚠️ <b>AlphaPilot 异常</b>"] + [f"• {_escape(k)}：{_escape(v)}" for k, v in bad.items()]
+    if known - set(bad):
+        lines.append(f"✅ AlphaPilot 已恢复：{_escape('、'.join(sorted(known - set(bad))))}")
+    text = "\n".join(lines)
+    if not text or not send(text):
         return None                     # 没发出去就不记账，下次重试
-    if text or set(bad) != known:
-        atomic_json_write(state_file, {"failing": sorted(bad), "sent_at": time.time() if text else sent_at})
+    atomic_json_write(state_file, {"failing": sorted(bad), "sent_at": time.time()})
     return text
 
 

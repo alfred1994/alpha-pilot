@@ -99,11 +99,14 @@ class MonitorTests(unittest.TestCase):
         with patch.object(monitor.time, "time", return_value=time.time() + monitor.REMIND_SECONDS + 1):
             run()
         self.assertEqual(len(sent), 3)
+        os.remove(os.path.join(self.paths["backup_dir"], "ai_agent_20261220_234000.db"))    # 又坏一项，随后先坏的那项恢复：两次都要说清楚是哪一项
+        run()
         os.utime(self.lock)
         run()
         run()
-        self.assertEqual(len(sent), 4)
-        self.assertIn("已恢复", sent[-1])
+        self.assertEqual(len(sent), 5)
+        self.assertIn("账本备份", sent[-2])
+        self.assertEqual(sent[-1], "✅ AlphaPilot 已恢复：AI 交易员")
 
 
 if __name__ == "__main__":

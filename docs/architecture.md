@@ -45,7 +45,7 @@ Baostock     ──► data/industry_map.py   ──► industry_map.json   行�
 | 单元 | 时间 | 命令 |
 | --- | --- | --- |
 | `alpha-pilot-data-sync.timer` | 工作日 18:30、20:30 | `--data-sync` |
-| `alpha-pilot-health.timer` | 每 10 分钟 | `--health --notify` |
+| `alpha-pilot-health.timer` | 8:00–23:50 每 10 分钟 | `--health --notify` |
 | `alpha-pilot-db-maintenance.timer` | 每天 23:40 | `--db-maintenance` |
 | `alpha-pilot-lottery-picks.timer` | 每天 16:00 | `--lottery-picks` |
 | `alpha-pilot-lottery-capture.timer` | 每半小时（15 点档除外） | `--lottery-capture` |
